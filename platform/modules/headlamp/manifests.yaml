@@ -6042,10 +6042,10 @@ data:
     const SUMMARY_STATS = [
       { id: 'availability.ratio', label: 'Observed check availability', unit: 'percent', lowerIsBetter: false },
       { id: 'availability.failure_intervals', label: 'Failure periods', unit: 'count', lowerIsBetter: true },
-      { id: 'workloads.cpu.peak_ratio', label: 'CPU usage against requests', unit: 'ratio', lowerIsBetter: true },
-      { id: 'workloads.memory.peak_ratio', label: 'Memory usage against requests', unit: 'ratio', lowerIsBetter: true },
+      { id: 'workloads.ready_ratio', label: 'Ready replicas', unit: 'percent', lowerIsBetter: false },
       { id: 'workloads.restarts', label: 'Container restarts', unit: 'count', lowerIsBetter: true },
-      { id: 'workloads.throttled_ratio', label: 'Throttled CPU periods', unit: 'ratio', lowerIsBetter: true }
+      { id: 'workloads.cpu_request_utilization', label: 'CPU usage against requests', unit: 'percent' },
+      { id: 'workloads.memory_request_utilization', label: 'Memory usage against requests', unit: 'percent' }
     ];
 
     /** Index every section statistic by id, so a section can be read without order rules. */
@@ -6073,7 +6073,8 @@ data:
       const rows = [];
       for (const definition of SUMMARY_STATS) {
         const entry = current[definition.id];
-        if (!entry) {
+        if (!entry || !Number.isFinite(entry.stat.value?.value) || entry.stat.confidence === 'unknown' ||
+            !sectionsOf(report).some(section => section.id === entry.section && ['available', 'partial'].includes(section.state))) {
           continue;
         }
         const previousValue = previous[definition.id];
@@ -6364,6 +6365,28 @@ data:
         observations: findings.filter(finding => finding.kind === 'observation'),
         recommendations: findings.filter(finding => finding.kind === 'recommendation')
       };
+    }
+
+    // Compare observed quantities within one unit and one reporting window.
+    function workloadComparisons(report) {
+      const section = sectionsOf(report).find(item => item.id === 'workloads');
+      if (!section || !['available', 'partial'].includes(section.state)) return [];
+      const stats = statIndex(report);
+      const charts = [];
+      for (const [title, first, second, labels] of [
+        ['CPU usage', 'cpu_average', 'cpu_peak', ['Average', 'Peak']],
+        ['Memory working set', 'memory_average', 'memory_peak', ['Average', 'Peak']],
+        ['Network traffic', 'network_receive', 'network_transmit', ['Received', 'Sent']]
+      ]) {
+        const pair = [first, second].map(id => stats['workloads.' + id]?.stat);
+        if (!pair.every(stat => Number.isFinite(stat?.value?.value) && stat.value.value >= 0 &&
+            stat.confidence !== 'unknown') || pair[0].unit !== pair[1].unit) continue;
+        const max = Math.max(...pair.map(stat => stat.value.value));
+        charts.push({ title, bars: pair.map((stat, i) => ({
+          label: labels[i], value: formatStat(stat), percent: max ? 100 * stat.value.value / max : 0
+        })) });
+      }
+      return charts;
     }
 
     /** Map an evidence id to a readable label, unit and owning section. */
@@ -6920,7 +6943,7 @@ data:
               h(
                 Typography,
                 { variant: 'caption', color: row.delta.tone === 'default' ? 'text.secondary' : `${row.delta.tone}.main`, component: 'div' },
-                row.delta.text
+                row.delta.text === 'no comparison' ? '' : row.delta.text
               )
             )
           )
@@ -6935,6 +6958,39 @@ data:
             )
           : null
       );
+    }
+
+    function WorkloadOverview({ report }) {
+      const charts = workloadComparisons(report);
+      const stats = statIndex(report);
+      const measured = id => {
+        const stat = stats['workloads.' + id]?.stat;
+        return stat?.confidence !== 'unknown' && Number.isFinite(stat?.value?.value) ? stat.value.value : null;
+      };
+      const ready = measured('ready_replicas');
+      const desired = measured('desired_replicas');
+      const restarts = measured('restarts');
+      const observations = [];
+      if (ready !== null && desired !== null) {
+        observations.push(ready < desired
+          ? (desired - ready) + ' of ' + desired + ' desired replicas were unavailable at the end of the window.'
+          : ready + ' of ' + desired + ' desired replicas were ready at the end of the window.');
+      }
+      if (restarts !== null) observations.push('Observed container restarts during the window: ' + restarts + '.');
+      if (!charts.length) return null;
+      return h(Box, { component: 'section', sx: { mb: 3 } },
+        h(Typography, { variant: 'h6', component: 'h2' }, 'Workload profile'),
+        h(Typography, { variant: 'body2', sx: { mt: 0.5 } }, observations.join(' ')),
+        h(Box, { sx: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 2, mt: 1 } },
+          charts.map(chart => h(Paper, { key: chart.title, variant: 'outlined', sx: { p: 2 } },
+            h(Typography, { variant: 'subtitle1' }, chart.title),
+            chart.bars.map((bar, i) => h(Box, { key: bar.label, sx: { mt: 1.5 } },
+              h(Box, { sx: { display: 'flex', justifyContent: 'space-between', gap: 1 } },
+                h(Typography, { variant: 'caption' }, bar.label),
+                h(Typography, { variant: 'body2' }, bar.value)),
+              h(Box, { sx: { height: 8, bgcolor: 'action.hover', borderRadius: 1 } },
+                h(Box, { sx: { width: bar.percent + '%', height: '100%', borderRadius: 1,
+                  bgcolor: i ? 'info.main' : 'primary.main' } }))))))));
     }
 
     function Coverage(props) {
@@ -7124,21 +7180,21 @@ data:
               Box,
               null,
               h(Summary, { report, rows, overallState: overallState(report) }),
+              h(WorkloadOverview, { report }),
               h(Findings, {
                 observations: findings.observations,
-                recommendations: findings.recommendations,
+                recommendations: findings.recommendations.filter(item => item.category !== 'coverage'),
                 describeEvidence: finding => describeEvidence(finding, evidence)
               }),
-              h(Coverage, { report }),
-              h(Divider, { sx: { mb: 2 } }),
-              sections.map(section =>
-                h(SectionView, {
-                  key: section.id,
-                  section,
-                  rows: rankedBySection[section.id] || [],
-                  timeZone
-                })
-              ),
+              sections.filter(section => ['available', 'partial', 'stale'].includes(section.state)).map(section =>
+                h(SectionView, { key: section.id, section, rows: rankedBySection[section.id] || [], timeZone })),
+              h('details', { style: { marginBottom: 16 } },
+                h('summary', { style: { cursor: 'pointer' } }, 'Data coverage and limitations'),
+                sections.filter(section => !['available', 'partial', 'stale'].includes(section.state)).map(section =>
+                  h(Box, { key: section.id, sx: { my: 1 } },
+                    h(Typography, { variant: 'subtitle2' }, section.title),
+                    h(Typography, { variant: 'body2' }, section.detail || describeState(section.state).detail))),
+                h(Coverage, { report })),
               (report.warnings || []).length > 0
                 ? h(
                     Alert,
@@ -7192,7 +7248,7 @@ data:
   package.json: |
     {
       "name": "@sre-platform/headlamp-sre-reports",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "description": "Read-only SRE period reports for the Headlamp operator console: availability, workloads, alerts and changes, with explicit coverage, retention and failure states",
       "private": true,
       "license": "Apache-2.0",
