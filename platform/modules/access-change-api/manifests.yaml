@@ -235,7 +235,7 @@ spec:
         app.kubernetes.io/name: access-change-api
         app.kubernetes.io/instance: access-change-api
       annotations:
-        sre.platform.io/config-checksum: "sha256:99b71892fbe52ae93f9a9758136cfa40e5467d21db8149f0aef328a2f63b8cfb"
+        sre.platform.io/config-checksum: "sha256:667d73d88f7306c0030c6877fcb636a477de9b6083b498119e80e5a0f50c9f0a"
     spec:
       serviceAccountName: access-change-api
       securityContext:
@@ -598,6 +598,115 @@ data:
               interval: 1m
               name: Policy Reporter UI
               url: http://policy-reporter.172.105.93.230.nip.io/
+            - expectedStatusCodes:
+              - 200
+              - 201
+              - 202
+              - 204
+              - 301
+              - 302
+              - 303
+              - 304
+              - 307
+              - 308
+              group: Customer websites
+              id: electrocraft-updates
+              interval: 60s
+              maxResponseTimeMs: 5000
+              name: ElectroCraft MotionPRO update catalog - availability and listing rendering
+              timeout: 10s
+              url: https://updates.electrocraft.com/motionpro/
+            - expectedStatusCodes:
+              - 200
+              - 201
+              - 202
+              - 204
+              - 301
+              - 302
+              - 303
+              - 304
+              - 307
+              - 308
+              group: Customer websites
+              id: hansen-dc-motors
+              interval: 60s
+              maxResponseTimeMs: 5000
+              name: Hansen DC Brush Motors catalog - availability and essential rendering
+              timeout: 10s
+              url: https://www.hansen-motor.com/products/dc-motors/
+            - expectedStatusCodes:
+              - 200
+              - 201
+              - 202
+              - 204
+              - 301
+              - 302
+              - 303
+              - 304
+              - 307
+              - 308
+              group: Customer websites
+              id: hansen-motor
+              interval: 60s
+              maxResponseTimeMs: 5000
+              name: Hansen Corporation public site - availability and essential rendering
+              timeout: 10s
+              url: https://www.hansen-motor.com/
+            - expectedStatusCodes:
+              - 200
+              - 201
+              - 202
+              - 204
+              - 301
+              - 302
+              - 303
+              - 304
+              - 307
+              - 308
+              group: Customer websites
+              id: mechatronics-bearing
+              interval: 60s
+              maxResponseTimeMs: 5000
+              name: Mechatronics Bearing Group public site - availability and essential
+                rendering
+              timeout: 10s
+              url: https://www.mechatronicsbearing.com/
+            - expectedStatusCodes:
+              - 200
+              - 201
+              - 202
+              - 204
+              - 301
+              - 302
+              - 303
+              - 304
+              - 307
+              - 308
+              group: Customer websites
+              id: new-media-consulting
+              interval: 60s
+              maxResponseTimeMs: 5000
+              name: New Media Consulting public site - availability and essential rendering
+              timeout: 10s
+              url: https://newmediaconsulting.com/
+            - expectedStatusCodes:
+              - 200
+              - 201
+              - 202
+              - 204
+              - 301
+              - 302
+              - 303
+              - 304
+              - 307
+              - 308
+              group: Customer websites
+              id: plantmaster
+              interval: 60s
+              maxResponseTimeMs: 5000
+              name: PlantMaster public site - availability and essential rendering
+              timeout: 10s
+              url: https://plantmaster.com/
           enabled: true
         headlamp:
           config:

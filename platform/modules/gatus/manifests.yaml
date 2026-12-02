@@ -45,6 +45,33 @@ data:
       url: https://auth.172.105.93.230.nip.io/
     - alerts: []
       conditions:
+      - '[STATUS] == any(200, 201, 202, 204, 301, 302, 303, 304, 307, 308)'
+      - '[RESPONSE_TIME] < 5000'
+      group: Customer websites
+      interval: 1m
+      method: GET
+      name: ElectroCraft MotionPRO update catalog - availability and listing rendering
+      url: https://updates.electrocraft.com/motionpro/
+    - alerts: []
+      conditions:
+      - '[STATUS] == any(200, 201, 202, 204, 301, 302, 303, 304, 307, 308)'
+      - '[RESPONSE_TIME] < 5000'
+      group: Customer websites
+      interval: 1m
+      method: GET
+      name: Hansen DC Brush Motors catalog - availability and essential rendering
+      url: https://www.hansen-motor.com/products/dc-motors/
+    - alerts: []
+      conditions:
+      - '[STATUS] == any(200, 201, 202, 204, 301, 302, 303, 304, 307, 308)'
+      - '[RESPONSE_TIME] < 5000'
+      group: Customer websites
+      interval: 1m
+      method: GET
+      name: Hansen Corporation public site - availability and essential rendering
+      url: https://www.hansen-motor.com/
+    - alerts: []
+      conditions:
       - '[STATUS] == 200'
       group: Platform
       interval: 1m
@@ -61,12 +88,39 @@ data:
       url: https://headlamp.172.105.93.230.nip.io/
     - alerts: []
       conditions:
+      - '[STATUS] == any(200, 201, 202, 204, 301, 302, 303, 304, 307, 308)'
+      - '[RESPONSE_TIME] < 5000'
+      group: Customer websites
+      interval: 1m
+      method: GET
+      name: Mechatronics Bearing Group public site - availability and essential rendering
+      url: https://www.mechatronicsbearing.com/
+    - alerts: []
+      conditions:
+      - '[STATUS] == any(200, 201, 202, 204, 301, 302, 303, 304, 307, 308)'
+      - '[RESPONSE_TIME] < 5000'
+      group: Customer websites
+      interval: 1m
+      method: GET
+      name: New Media Consulting public site - availability and essential rendering
+      url: https://newmediaconsulting.com/
+    - alerts: []
+      conditions:
       - '[STATUS] == 200'
       group: Secrets
       interval: 1m
       method: GET
       name: OpenBao API
       url: https://openbao.172.105.93.230.nip.io/v1/sys/health
+    - alerts: []
+      conditions:
+      - '[STATUS] == any(200, 201, 202, 204, 301, 302, 303, 304, 307, 308)'
+      - '[RESPONSE_TIME] < 5000'
+      group: Customer websites
+      interval: 1m
+      method: GET
+      name: PlantMaster public site - availability and essential rendering
+      url: https://plantmaster.com/
     - alerts: []
       conditions:
       - '[STATUS] == 200'
@@ -129,7 +183,7 @@ spec:
         app.kubernetes.io/name: gatus
         app.kubernetes.io/instance: gatus
       annotations:
-        checksum/config: 1aea2125eae005b5de161ae09ada196662d0fede1bdbb6a464e2a8021771836f
+        checksum/config: 85b092a02e325aefd93dd9259edde631fec44468e282a01c81bc72c4ad1d6c6b
     spec:
       
       serviceAccountName: gatus
