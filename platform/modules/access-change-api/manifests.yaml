@@ -235,7 +235,7 @@ spec:
         app.kubernetes.io/name: access-change-api
         app.kubernetes.io/instance: access-change-api
       annotations:
-        sre.platform.io/config-checksum: "sha256:f7d4337656a7ca4e099d3855f28399b9f7009015834191a429e59471dd46636d"
+        sre.platform.io/config-checksum: "sha256:73c7dc57a3910972159a30273a4bb35b11ea1cdcdedd2ac057174938bef62e27"
     spec:
       serviceAccountName: access-change-api
       securityContext:
@@ -656,7 +656,6 @@ data:
               maximaBranding: true
               opencost: true
               prometheus: true
-              sreReports: true
             publicURL: https://headlamp.172.105.93.230.nip.io
           enabled: true
         holmes:
@@ -677,31 +676,6 @@ data:
               storageUsdPerGiBHour: 0.000147088
           enabled: true
         prometheus:
-          enabled: true
-        sre-reports:
-          config:
-            grants:
-            - clusters:
-              - bridge
-              namespaces:
-              - headlamp
-              roles:
-              - viewer
-              subjects:
-              - platform-admin
-            groupRoles:
-            - group: platform-operators
-              role: viewer
-            image:
-              digest: sha256:61d2a71976befd9613e27a8b0fa0bb9a00a94214bd532ff6e0aa36e5c38fa30a
-              pullSecretName: headlamp-registry-pull
-              repository: ghcr.io/dawid-koldras-home/sre-platform-sre-reports-api
-            ingress:
-              enabled: true
-            prometheus:
-              timeoutSeconds: 20
-              url: http://prometheus-server.prometheus.svc.cluster.local:80
-            tenant: sre-tools
           enabled: true
       profile: platform
       profileAcknowledgement: preview
