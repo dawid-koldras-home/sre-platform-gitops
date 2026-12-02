@@ -6360,14 +6360,9 @@ data:
       }));
     }
 
-    /** Split findings into observed facts and recommendations. */
-    function splitFindings(report) {
-      const findings = report && Array.isArray(report.findings) ? report.findings : [];
-      return {
-        observations: findings.filter(finding => finding.kind === 'observation'),
-        recommendations: findings.filter(finding => finding.kind === 'recommendation')
-      };
-    }
+    // The page renders no findings block: the report may still carry `findings`, and
+    // the document stays authoritative, but observed facts and recommendations are
+    // not displayed here, so no helper splits or describes them.
 
     // Compare observed quantities within one unit and one reporting window.
     function workloadComparisons(report) {
@@ -6389,29 +6384,6 @@ data:
         })) });
       }
       return charts;
-    }
-
-    /** Map an evidence id to a readable label, unit and owning section. */
-    function evidenceIndex(report) {
-      const index = {};
-      for (const section of sectionsOf(report)) {
-        for (const stat of section.stats || []) {
-          index[stat.id] = { label: stat.label, unit: stat.unit, kind: 'stat', section: section.id };
-        }
-        for (const series of section.series || []) {
-          index[series.id] = { label: series.label, unit: series.unit, kind: 'series', section: section.id };
-        }
-      }
-      return index;
-    }
-
-    /** Readable evidence references for one finding, without exposing query text. */
-    function describeEvidence(finding, index) {
-      const evidence = finding && Array.isArray(finding.evidence) ? finding.evidence : [];
-      return evidence.map(id => {
-        const entry = index[id];
-        return entry ? `${entry.label} (${entry.section})` : id;
-      });
     }
 
     /**
@@ -6944,15 +6916,308 @@ data:
       });
     }
 
+      // ---- src/sites.js ----
+    // Per-website availability and response-time cards.
+    //
+    // The TASK-253 availability section already publishes two things for every
+    // observed endpoint: a per-site summary (`endpoints[]`) and, budget permitting,
+    // two detail series whose ids are derived from the endpoint label. This module
+    // only *joins* them. It never re-derives an uptime, a p95 or a coverage figure
+    // from the points, because the report's own summary is the authoritative number
+    // and a second computation in the browser could disagree with it.
+    //
+    // The join key is the endpoint slug. `slugLabel` mirrors the Go `slug` function
+    // in `internal/srereport/section_availability.go` exactly, so the page finds the
+    // same series the API named. A mismatch would silently drop every chart, which
+    // is why the edge cases (punctuation, mixed case, leading/trailing separators,
+    // long labels) are pinned by tests rather than assumed.
+    //
+    // Everything here is a pure function of the report document: no DOM, no network,
+    // no clock.
+
+
+    const SITE_EM_DASH = '\u2014';
+
+    /** The note shown when the API truncated the endpoint detail series. */
+    const SERIES_BUDGET_NOTE = 'chart unavailable (series budget)';
+
+    /** The note shown when an endpoint simply has no detail series. */
+    const NO_SERIES_NOTE = 'chart unavailable (no detail series returned for this endpoint)';
+
+    /**
+     * Convert a display label into the series-id fragment the report used.
+     *
+     * This is a byte-for-byte mirror of the Go `slug` function: lowercase, every run
+     * of non `[a-z0-9]` characters becomes one `-` (never at the start), leading and
+     * trailing `-` are trimmed, an empty result is `unnamed`, and the result is
+     * truncated to 80 characters. The truncation happens *after* the trim, exactly
+     * as the Go code does it, so a label whose 80th character is a separator keeps
+     * that trailing `-` here too.
+     */
+    function slugLabel(value) {
+      const text = typeof value === 'string' ? value : value === null || value === undefined ? '' : String(value);
+      let builder = '';
+      let lastDash = false;
+      for (const character of text.toLowerCase()) {
+        if ((character >= 'a' && character <= 'z') || (character >= '0' && character <= '9')) {
+          builder += character;
+          lastDash = false;
+          continue;
+        }
+        if (!lastDash && builder !== '') {
+          builder += '-';
+          lastDash = true;
+        }
+      }
+      const trimmed = builder.replace(/^-+/, '').replace(/-+$/, '');
+      if (trimmed === '') {
+        return 'unnamed';
+      }
+      return trimmed.length > 80 ? trimmed.slice(0, 80) : trimmed;
+    }
+
+    function thresholdsOf(series) {
+      const list = series && Array.isArray(series.thresholds) ? series.thresholds : [];
+      const out = [];
+      for (const threshold of list) {
+        if (!threshold || !Number.isFinite(threshold.value)) {
+          continue;
+        }
+        out.push({
+          id: typeof threshold.id === 'string' ? threshold.id : '',
+          label: typeof threshold.label === 'string' ? threshold.label : 'reference',
+          value: threshold.value,
+          comparator: typeof threshold.comparator === 'string' ? threshold.comparator : '',
+          unit: typeof threshold.unit === 'string' ? threshold.unit : ''
+        });
+      }
+      return out;
+    }
+
+    function markerOf(points, kind, unit) {
+      if (!Array.isArray(points) || points.length === 0) {
+        return null;
+      }
+      let index = null;
+      let value = null;
+      if (kind === 'last') {
+        for (let cursor = points.length - 1; cursor >= 0; cursor -= 1) {
+          if (points[cursor].value !== null) {
+            index = cursor;
+            value = points[cursor].value;
+            break;
+          }
+        }
+      } else {
+        for (let cursor = 0; cursor < points.length; cursor += 1) {
+          const candidate = points[cursor].value;
+          if (candidate === null) {
+            continue;
+          }
+          if (value === null || candidate > value) {
+            value = candidate;
+            index = cursor;
+          }
+        }
+      }
+      if (index === null) {
+        return null;
+      }
+      return {
+        kind,
+        index,
+        timestamp: points[index].timestamp,
+        value,
+        unit,
+        display: unit === 'ratio' ? formatValue(value * 100, 'percent') : formatValue(value, unit)
+      };
+    }
+
+    function hasObservation(points) {
+      return points.some(point => point.value !== null && point.value !== undefined);
+    }
+
+    function stateRank(state) {
+      // Worst first: anything that is not plainly available leads, so a degraded or
+      // partially covered site is never pushed below a healthy one by alphabetical
+      // order. A state this page does not know is treated as not-available, which is
+      // the same fail-closed reading the section chips use.
+      return state === 'available' ? 1 : 0;
+    }
+
+    /**
+     * Per-site cards, ordered worst state first, then lowest uptime, then label.
+     *
+     * An endpoint keeps its summary numbers whether or not its detail series
+     * survived the series budget. When the series are missing the card says why:
+     * `chartNote` names the budget only when the section itself carries the
+     * `series_budget` warning, and otherwise reports that no detail series was
+     * returned. A missing chart is never drawn as an empty, healthy one.
+     */
+    function siteCards(report) {
+      const availability = sectionsOf(report).find(section => section.id === 'availability');
+      const rows = endpointRows(report);
+      if (rows.length === 0) {
+        return [];
+      }
+      const series = availability && Array.isArray(availability.series) ? availability.series : [];
+      const byId = {};
+      for (const entry of series) {
+        if (entry && typeof entry.id === 'string') {
+          byId[entry.id] = entry;
+        }
+      }
+      const truncated =
+        availability &&
+        Array.isArray(availability.warnings) &&
+        availability.warnings.some(warning => warning && warning.code === 'series_budget');
+
+      const cards = rows.map(row => {
+        const slug = slugLabel(row.label);
+        const availabilitySeries = byId[`availability.endpoint.${slug}`] || null;
+        const latencySeries = byId[`availability.latency.${slug}`] || null;
+        const availabilityPoints = availabilitySeries ? seriesPoints(availabilitySeries) : [];
+        const latencyPoints = latencySeries ? seriesPoints(latencySeries) : [];
+        const availabilityThresholds = thresholdsOf(availabilitySeries);
+        if (availabilityThresholds.length === 0) {
+          availabilityThresholds.push({
+            id: 'availability.target',
+            label: '99% availability target',
+            value: 0.99,
+            comparator: 'gte',
+            unit: 'ratio'
+          });
+        }
+        const latencyThresholds = thresholdsOf(latencySeries);
+        if (latencyThresholds.length === 0 && Number.isFinite(row.latencyP95)) {
+          latencyThresholds.push({
+            id: 'availability.latency',
+            label: 'p95 response time',
+            value: row.latencyP95,
+            comparator: 'lte',
+            unit: 'seconds'
+          });
+        }
+        const hasCharts = hasObservation(availabilityPoints) && hasObservation(latencyPoints);
+        return {
+          id: `availability.endpoint.${slug}`,
+          slug,
+          label: row.label,
+          group: row.group,
+          namespace: row.namespace,
+          service: row.service,
+          state: row.state,
+          stateRank: stateRank(row.state),
+          uptime: row.uptime,
+          uptimeDisplay: row.uptimeDisplay,
+          p95: row.latencyP95,
+          p95Display: row.latencyDisplay,
+          latencySamples: row.latencySamples,
+          downtimeIntervals: row.downtimeIntervals,
+          observed: row.observed,
+          expected: row.expected,
+          coverage: row.coverage,
+          coverageDisplay: row.coverageDisplay,
+          coverageDetail:
+            row.coverage === null ? SITE_EM_DASH : `${row.coverageDisplay} (${row.observed}/${row.expected})`,
+          latestSample: row.latestSample,
+          latestSampleDisplay: row.latestSample ? formatInstant(row.latestSample, report && report.timeZone) : SITE_EM_DASH,
+          availabilityPoints,
+          latencyPoints,
+          thresholds: { availability: availabilityThresholds, latency: latencyThresholds },
+          markers: {
+            availability: markerOf(availabilityPoints, 'last', 'ratio'),
+            latency: markerOf(latencyPoints, 'peak', 'seconds')
+          },
+          availabilityPeak: seriesPeak(availabilityPoints),
+          latencyPeak: seriesPeak(latencyPoints),
+          hasAvailabilityChart: hasObservation(availabilityPoints),
+          hasLatencyChart: hasObservation(latencyPoints),
+          hasCharts,
+          chartNote: hasCharts ? null : truncated === true ? SERIES_BUDGET_NOTE : NO_SERIES_NOTE
+        };
+      });
+
+      cards.sort((left, right) => {
+        if (left.stateRank !== right.stateRank) {
+          return left.stateRank - right.stateRank;
+        }
+        const leftUptime = left.uptime === null ? Infinity : left.uptime;
+        const rightUptime = right.uptime === null ? Infinity : right.uptime;
+        if (leftUptime !== rightUptime) {
+          return leftUptime - rightUptime;
+        }
+        if (left.label !== right.label) {
+          return left.label < right.label ? -1 : 1;
+        }
+        return 0;
+      });
+      return cards;
+    }
+
+    /**
+     * A bounded, accessible table equivalent of one card's two charts.
+     *
+     * The two series share the report grid, so they are joined by timestamp rather
+     * than by index: a truncated or gapped series would otherwise pair a value with
+     * the wrong instant. Availability is published as a ratio and shown here as a
+     * percentage, latency in seconds; a missing value stays an em dash.
+     */
+    function cardTable(card, limit) {
+      if (!card) {
+        return [];
+      }
+      const latencyByTime = new Map();
+      for (const point of card.latencyPoints || []) {
+        latencyByTime.set(point.timestamp, point.value);
+      }
+      const rows = [];
+      for (const point of card.availabilityPoints || []) {
+        const latency = latencyByTime.has(point.timestamp) ? latencyByTime.get(point.timestamp) : null;
+        if (point.value === null && latency === null) {
+          continue;
+        }
+        rows.push({ timestamp: point.timestamp, availability: point.value, latency });
+      }
+      if (rows.length === 0) {
+        for (const point of card.latencyPoints || []) {
+          if (point.value !== null) {
+            rows.push({ timestamp: point.timestamp, availability: null, latency: point.value });
+          }
+        }
+      }
+      if (rows.length === 0) {
+        return [];
+      }
+      const maximum = Number.isFinite(limit) && limit > 0 ? limit : 12;
+      const step = Math.max(1, Math.ceil(rows.length / maximum));
+      const sampled = [];
+      for (let index = 0; index < rows.length; index += step) {
+        sampled.push(rows[index]);
+      }
+      const last = rows[rows.length - 1];
+      if (sampled[sampled.length - 1] !== last) {
+        sampled.push(last);
+      }
+      return sampled.map(row => ({
+        timestamp: row.timestamp,
+        availability: formatValue(row.availability === null ? null : row.availability * 100, 'percent'),
+        latency: formatValue(row.latency, 'seconds')
+      }));
+    }
+
       // ---- src/view.js ----
     // The SRE Reports page.
     //
-    // The page is the report: a title and window, a KPI summary with units and
-    // previous-period deltas, evidence-backed highlights, then the sections in the
-    // contract's order. Each section states its own coverage, so an operator can tell
-    // "healthy" from "we could not read this" without leaving the page. Findings sit
-    // next to the evidence they reference, and observations are never mixed with
-    // recommendations.
+    // The page is the report: a title and window, the primary observations, the
+    // per-website availability and response-time cards, a KPI summary with units and
+    // previous-period deltas, then the sections in the contract's order. Each section
+    // states its own coverage, so an operator can tell "healthy" from "we could not
+    // read this" without leaving the page.
+    //
+    // The page renders no findings block. The report may still carry `findings`, and
+    // the document remains authoritative, but observed facts and recommendations are
+    // not displayed here: the task that owns this page removed that block.
     //
     // Every section degrades on its own: a failed source marks its section and leaves
     // the rest of the report readable. The page holds no credential, renders no
@@ -7260,97 +7525,297 @@ data:
       );
     }
 
-    function EndpointTimeline({ points, timeZone }) {
-      if (!points?.length) return null;
-      const groups = Math.min(points.length, 48);
-      const bins = Array.from({ length: groups }, (_, index) => {
-        const chunk = points.slice(Math.floor(index * points.length / groups), Math.floor((index + 1) * points.length / groups));
-        const measured = chunk.filter(point => Number.isFinite(point.value));
-        const failed = measured.filter(point => point.value < 0.5).length;
-        const label = failed ? 'Failure observed' : measured.length === 0 ? 'No data'
-          : measured.length < chunk.length ? 'Incomplete observations' : 'Passing';
-        const color = failed ? 'error.main' : !measured.length ? 'action.disabled' :
-          measured.length < chunk.length ? 'warning.main' : 'success.main';
-        return h(Box, { key: index, component: 'span', title: formatInstant(chunk[0].timestamp, timeZone) +
-          ' - ' + formatInstant(chunk[chunk.length - 1].timestamp, timeZone) + ': ' + label +
-          ' (' + measured.length + '/' + chunk.length + ' samples)',
-          sx: { flex: 1, height: 12, bgcolor: color } });
-      });
-      return h(Box, { role: 'img', 'aria-label': 'Gatus check history from oldest to newest; uptime and coverage are shown in this row.',
-        sx: { display: 'flex', gap: '1px', minWidth: 140, maxWidth: 280, mt: 0.75 } }, bins);
-    }
-
-    function EndpointTable(props) {
-      const rows = endpointRows(props.report);
-      if (rows.length === 0) {
+    // One small time chart on a site card. The availability chart is pinned to the
+    // 0-100% band with the 99% target drawn as a reference, and the latency chart
+    // keeps its own natural range with the card's p95 drawn as a reference. A gap
+    // breaks the line rather than being drawn through, and the marked point (the last
+    // observed availability, the observed latency peak) is labelled with its value so
+    // the chart and the summary number above it cannot disagree.
+    function SiteMiniChart(props) {
+      const chart = props.chart;
+      const geometry = { width: 360, height: 120, thresholds: chart.axisThresholds };
+      const built = buildSeriesPaths(chart.points, geometry);
+      const ticks = chartTickPositions(chart.points, props.timeZone, 3);
+      if (built.paths.length === 0) {
         return h(
           Typography,
-          { variant: 'body2', color: 'text.secondary', sx: { mt: 1 } },
-          'No per-site endpoint summary was returned for this window; the section total above is not attributed to any site.'
+          { variant: 'caption', color: 'text.secondary', component: 'div', sx: { mt: 1 } },
+          `${chart.title}: no observed samples in this window.`
         );
       }
+      const marker = chart.marker;
+      const markerX = marker ? built.x(Date.parse(marker.timestamp)) : 0;
+      const markerY = marker ? built.y(marker.value) : 0;
+      const referenceLines = chart.thresholds.map((threshold, index) =>
+        h('line', {
+          key: `site-threshold-${index}`,
+          x1: 0,
+          x2: geometry.width,
+          y1: built.y(threshold.value),
+          y2: built.y(threshold.value),
+          stroke: 'var(--mui-palette-warning-main, #f0a500)',
+          strokeDasharray: '4 4',
+          strokeWidth: 1
+        })
+      );
+      const tickLabels = ticks.map((tick, index) =>
+        h(
+          'text',
+          {
+            key: `site-tick-${index}`,
+            x: built.x(Date.parse(tick.timestamp)),
+            y: geometry.height + 14,
+            fontSize: 10,
+            fill: 'currentColor',
+            opacity: 0.7,
+            textAnchor: index === 0 ? 'start' : index === ticks.length - 1 ? 'end' : 'middle'
+          },
+          tick.label
+        )
+      );
       return h(
         Box,
-        { sx: { mt: 1 } },
-        h(Typography, { variant: 'h6', component: 'h2' }, 'Website availability'),
-        h(Typography, { variant: 'caption', color: 'text.secondary' },
-          'Gatus history, oldest to newest: green passing, red failure, amber partial, gray unobserved.'),
+        { sx: { minWidth: 0 } },
         h(
-          TableContainer,
-          null,
-          h(
-            Table,
-            { size: 'small' },
-            h(
-              TableHead,
-              null,
-              h(
-                TableRow,
-                null,
-                h(TableCell, null, 'Site'),
-                h(TableCell, null, 'State'),
-                h(TableCell, { align: 'right' }, 'Observed uptime'),
-                h(TableCell, { align: 'right' }, 'Downtime periods'),
-                h(TableCell, { align: 'right' }, 'Latency p95'),
-                h(TableCell, { align: 'right' }, 'Coverage')
+          'svg',
+          {
+            viewBox: `0 0 ${geometry.width} ${geometry.height + 18}`,
+            width: '100%',
+            height: 140,
+            role: 'img',
+            'aria-label': chart.ariaLabel,
+            style: { overflow: 'visible' }
+          },
+          referenceLines,
+          built.paths.map((path, index) =>
+            h('path', {
+              key: `site-path-${index}`,
+              d: path,
+              fill: 'none',
+              stroke: 'currentColor',
+              strokeWidth: 1.5,
+              strokeLinejoin: 'round',
+              strokeLinecap: 'round'
+            })
+          ),
+          marker
+            ? h('circle', {
+                key: 'site-marker',
+                cx: markerX,
+                cy: markerY,
+                r: 3.5,
+                fill: 'currentColor'
+              })
+            : null,
+          marker
+            ? h(
+                'text',
+                {
+                  key: 'site-marker-label',
+                  x: Math.min(markerX + 6, geometry.width - 70),
+                  y: Math.max(markerY - 6, 10),
+                  fontSize: 10,
+                  fill: 'currentColor'
+                },
+                `${marker.kind === 'last' ? 'last' : 'peak'} ${marker.display}`
               )
-            ),
+            : null,
+          tickLabels
+        ),
+        h(
+          Typography,
+          { variant: 'caption', color: 'text.secondary', component: 'div' },
+          `${chart.title} · times in ${props.timeZone}`
+        )
+      );
+    }
+
+    // One website. The summary numbers are the report's own endpoint statistics and
+    // are always shown, even when the detail series were truncated by the series
+    // budget; in that case the card says so instead of drawing an empty chart.
+    function SiteCard(props) {
+      const card = props.card;
+      const timeZone = props.timeZone;
+      const availabilityChart = {
+        key: 'availability',
+        title: 'Availability (0-100%)',
+        points: card.availabilityPoints,
+        unit: 'ratio',
+        thresholds: card.thresholds.availability,
+        axisThresholds: [
+          { value: 0 },
+          { value: 1 }
+        ].concat(card.thresholds.availability),
+        marker: card.markers.availability,
+        ariaLabel:
+          `${card.label} availability over the report window in ${timeZone}: ` +
+          `observed uptime ${card.uptimeDisplay}, ${card.observed} of ${card.expected} samples observed` +
+          (card.markers.availability ? `, last observed ${card.markers.availability.display}` : '') +
+          `, 99% target marked`
+      };
+      const latencyChart = {
+        key: 'latency',
+        title: 'Response time (s)',
+        points: card.latencyPoints,
+        unit: 'seconds',
+        thresholds: card.thresholds.latency,
+        axisThresholds: card.thresholds.latency,
+        marker: card.markers.latency,
+        ariaLabel:
+          `${card.label} response time in seconds over the report window in ${timeZone}: ` +
+          `p95 ${card.p95Display}, ${card.latencySamples} latency samples` +
+          (card.markers.latency ? `, peak ${card.markers.latency.display}` : '')
+      };
+      const meta = [card.group, card.namespace, card.service].filter(part => typeof part === 'string' && part !== '');
+      const table = cardTable(card, 12);
+      return h(
+        Paper,
+        {
+          variant: 'outlined',
+          component: 'article',
+          sx: { p: 2, minWidth: 0 },
+          'aria-label': `${card.label} availability and response time`
+        },
+        h(
+          Box,
+          { sx: { display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap' } },
+          h(Typography, { variant: 'subtitle1', component: 'h3', sx: { flexGrow: 1, minWidth: 0 } }, card.label),
+          h(StateChip, { state: card.state })
+        ),
+        meta.length > 0
+          ? h(Typography, { variant: 'caption', color: 'text.secondary', component: 'div' }, meta.join(' · '))
+          : null,
+        h(
+          Box,
+          {
+            sx: {
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))',
+              gap: 1,
+              mt: 1
+            }
+          },
+          [
+            { id: 'sla', label: 'SLA (observed uptime)', value: card.uptimeDisplay },
+            { id: 'p95', label: 'Response time p95', value: card.p95Display },
+            { id: 'downtime', label: 'Downtime periods', value: String(card.downtimeIntervals) },
+            { id: 'coverage', label: 'Observation coverage', value: card.coverageDetail }
+          ].map(metric =>
             h(
-              TableBody,
-              null,
-              rows.map(row =>
+              Box,
+              { key: metric.id },
+              h(Typography, { variant: 'caption', color: 'text.secondary', component: 'div' }, metric.label),
+              h(Typography, { variant: 'body2', component: 'div' }, metric.value)
+            )
+          )
+        ),
+        h(
+          Typography,
+          { variant: 'caption', color: 'text.secondary', component: 'div', sx: { mt: 0.5 } },
+          `Latest sample ${card.latestSampleDisplay} · ${card.observed} observed / ${card.expected} expected samples`
+        ),
+        card.hasCharts
+          ? h(
+              Box,
+              {
+                sx: {
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+                  gap: 2,
+                  mt: 1
+                }
+              },
+              h(SiteMiniChart, { chart: availabilityChart, timeZone }),
+              h(SiteMiniChart, { chart: latencyChart, timeZone })
+            )
+          : h(
+              Alert,
+              { severity: 'info', sx: { mt: 1 } },
+              `${card.chartNote}. The summary numbers above still cover this endpoint; no chart is drawn from missing series.`
+            ),
+        table.length > 0
+          ? h(
+              'details',
+              { style: { marginTop: 8 } },
+              h('summary', { style: { cursor: 'pointer' } }, 'Table view'),
+              h(
+                Table,
+                { size: 'small' },
                 h(
-                  TableRow,
-                  { key: row.label },
+                  TableHead,
+                  null,
                   h(
-                    TableCell,
+                    TableRow,
                     null,
-                    row.label,
-                    h(EndpointTimeline, { points: props.series?.find(item => item.kind === 'availability' && item.label === row.label)?.points,
-                      timeZone: props.timeZone }),
-                    row.namespace || row.service
-                      ? h(
-                          Typography,
-                          { variant: 'caption', color: 'text.secondary', component: 'div' },
-                          [row.namespace, row.service].filter(part => part !== '').join(' · ')
-                        )
-                      : null
-                  ),
-                  h(TableCell, null, h(StateChip, { state: row.state })),
-                  h(TableCell, { align: 'right' }, row.uptimeDisplay),
-                  h(TableCell, { align: 'right' }, String(row.downtimeIntervals)),
-                  h(TableCell, { align: 'right' }, row.latencyDisplay),
-                  h(
-                    TableCell,
-                    { align: 'right' },
-                    row.coverage === null
-                      ? '—'
-                      : `${row.coverageDisplay} (${row.observed}/${row.expected})`
+                    h(TableCell, null, 'Time'),
+                    h(TableCell, { align: 'right' }, 'Availability'),
+                    h(TableCell, { align: 'right' }, 'Response time')
+                  )
+                ),
+                h(
+                  TableBody,
+                  null,
+                  table.map((entry, index) =>
+                    h(
+                      TableRow,
+                      { key: `site-sample-${index}` },
+                      h(TableCell, null, formatInstant(entry.timestamp, timeZone)),
+                      h(TableCell, { align: 'right' }, entry.availability),
+                      h(TableCell, { align: 'right' }, entry.latency)
+                    )
                   )
                 )
               )
             )
+          : null
+      );
+    }
+
+    // Per-website availability and response time, drawn from the same report
+    // document as everything else. The cards are the only per-site table on the page:
+    // the availability section no longer repeats one, and each card carries its own
+    // collapsible table equivalent so a non-visual reader gets the same samples.
+    function SiteAvailability(props) {
+      const report = props.report;
+      const section = (report.sections || []).find(item => item.id === 'availability');
+      if (!section || !['available', 'partial', 'stale'].includes(section.state)) {
+        return null;
+      }
+      const cards = siteCards(report);
+      const heading = h(Typography, { variant: 'h6', component: 'h2' }, 'Website availability and response time');
+      if (cards.length === 0) {
+        return h(
+          Box,
+          { component: 'section', sx: { mb: 3 }, 'aria-label': 'Website availability and response time' },
+          heading,
+          h(
+            Typography,
+            { variant: 'body2', color: 'text.secondary', sx: { mt: 0.5 } },
+            'No per-site endpoint summary was returned for this window; the section total above is not attributed to any site.'
           )
+        );
+      }
+      return h(
+        Box,
+        { component: 'section', sx: { mb: 3 }, 'aria-label': 'Website availability and response time' },
+        heading,
+        h(
+          Typography,
+          { variant: 'caption', color: 'text.secondary', component: 'div', sx: { mb: 1 } },
+          'One card per observed website, worst state first. SLA, p95 and coverage are the report endpoint ' +
+            'statistics; the charts are that endpoint\u2019s own availability and response-time series in ' +
+            `${props.timeZone}. A gap is a gap, never a zero.`
+        ),
+        h(
+          Box,
+          {
+            sx: {
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
+              gap: 2
+            }
+          },
+          cards.map(card => h(SiteCard, { key: card.id, card, timeZone: props.timeZone }))
         )
       );
     }
@@ -7543,7 +8008,6 @@ data:
               )
             )
           : null,
-        section.id === 'availability' ? h(EndpointTable, { report: props.report, timeZone: props.timeZone, series: section.series }) : null,
         (section.intervals || []).length > 0
           ? h(
               Box,
@@ -7616,55 +8080,6 @@ data:
       );
     }
 
-    function Findings(props) {
-      const { observations, recommendations } = props;
-      if (observations.length === 0 && recommendations.length === 0) {
-        return null;
-      }
-      const render = (finding, index) =>
-        h(
-          Paper,
-          { variant: 'outlined', sx: { p: 1.5, mb: 1 }, key: `${finding.kind}-${index}` },
-          h(
-            Box,
-            { sx: { display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap' } },
-            h(Chip, { size: 'small', label: finding.severity, color: toneColor(finding.severity === 'critical' ? 'error' : finding.severity === 'warning' ? 'warning' : 'default') }),
-            h(Typography, { variant: 'subtitle2' }, finding.title)
-          ),
-          h(Typography, { variant: 'body2', sx: { mt: 0.5 } }, finding.detail),
-          finding.suggestedAction
-            ? h(Typography, { variant: 'body2', color: 'text.secondary', sx: { mt: 0.5 } }, `Suggested action: ${finding.suggestedAction}`)
-            : null,
-          (finding.evidence || []).length > 0
-            ? h(
-                Typography,
-                { variant: 'caption', color: 'text.secondary', component: 'div', sx: { mt: 0.5 } },
-                `Evidence: ${props.describeEvidence(finding).join('; ')}`
-              )
-            : null
-        );
-      return h(
-        Box,
-        { sx: { mb: 3 } },
-        observations.length > 0
-          ? h(
-              Box,
-              { sx: { mb: 2 } },
-              h(Typography, { variant: 'h6', component: 'h2', sx: { mb: 1 } }, 'Observed'),
-              observations.map(render)
-            )
-          : null,
-        recommendations.length > 0
-          ? h(
-              Box,
-              null,
-              h(Typography, { variant: 'h6', component: 'h2', sx: { mb: 1 } }, 'Recommended'),
-              recommendations.map(render)
-            )
-          : null
-      );
-    }
-
     function FilterBar({ filters, onChange }) {
       return h(Box, { sx: { mb: 2 } },
         h(TextField, {
@@ -7700,9 +8115,10 @@ data:
             (report.scope.service ? ` · service ${report.scope.service}` : '')
         ),
         h(Typography, { variant: 'caption', color: 'text.secondary', component: 'div' }, `Generated ${describedFreshness(report)} · catalog ${report.catalogVersion}`),
-        // The primary observations sit above the KPI summary: they are the four
-        // aligned peaks the report exists to lead with, and the summary rows below
-        // are the supporting period statistics.
+        // The primary observations and the per-website cards sit above the KPI
+        // summary: the four aligned peaks are what the report exists to lead with, the
+        // site cards answer "which website is up and how fast", and the summary rows
+        // below are the supporting period statistics.
         props.children || null,
         h(
           Box,
@@ -7888,8 +8304,6 @@ data:
       const timeZone = report ? report.timeZone || filters.timeZone : filters.timeZone;
       const rows = useMemo(() => summaryRows(report), [report]);
       const sections = useMemo(() => orderedSections(report), [report]);
-      const findings = useMemo(() => splitFindings(report), [report]);
-      const evidence = useMemo(() => evidenceIndex(report), [report]);
       const rankedBySection = useMemo(() => {
         const map = {};
         for (const section of sections) {
@@ -7951,13 +8365,9 @@ data:
               Box,
               null,
               h(Summary, { report, rows, overallState: overallState(report) },
-                h(PrimaryObservations, { report, timeZone })),
+                h(PrimaryObservations, { report, timeZone }),
+                h(SiteAvailability, { report, timeZone })),
               h(WorkloadOverview, { report }),
-              h(Findings, {
-                observations: findings.observations,
-                recommendations: findings.recommendations.filter(item => item.category !== 'coverage'),
-                describeEvidence: finding => describeEvidence(finding, evidence)
-              }),
               sections.filter(section => ['available', 'partial', 'stale'].includes(section.state)).map(section =>
                 h(SectionView, { key: section.id, section, report, rows: rankedBySection[section.id] || [], timeZone })),
               h('details', { style: { marginBottom: 16 } },
@@ -8020,15 +8430,15 @@ data:
   package.json: |
     {
       "name": "@sre-platform/headlamp-sre-reports",
-      "version": "0.1.3",
-      "description": "Read-only SRE period reports for the Headlamp operator console: aligned peak observations, availability, workloads, alerts and changes, with explicit coverage, retention and failure states",
+      "version": "0.1.4",
+      "description": "Read-only SRE period reports for the Headlamp operator console: aligned peak observations, per-website availability and response-time charts, workloads, alerts and changes, with explicit coverage, retention and failure states",
       "private": true,
       "license": "Apache-2.0",
       "main": "src/view.js",
       "type": "module",
       "scripts": {
         "build": "node build.mjs",
-        "test": "node --test test/format.test.mjs test/report.test.mjs test/primary.test.mjs test/payload.test.mjs"
+        "test": "node --test test/format.test.mjs test/report.test.mjs test/primary.test.mjs test/sites.test.mjs test/payload.test.mjs"
       },
       "devDependencies": {
         "@kinvolk/headlamp-plugin": "0.13.1"
@@ -17811,7 +18221,7 @@ spec:
   template:
     metadata:
       annotations:
-        sre.platform.io/headlamp-plugins-sha256: 7a8068e20400d62869d4ced8e025376939e1fd7d5035c992d82069a72a95baff
+        sre.platform.io/headlamp-plugins-sha256: 2f9555a91a90133f4db066e5220b33486f356773736d56b30f18f5d2f106d414
       labels:
         app.kubernetes.io/name: headlamp
         app.kubernetes.io/instance: headlamp
