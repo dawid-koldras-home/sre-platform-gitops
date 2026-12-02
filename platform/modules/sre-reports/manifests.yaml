@@ -93,6 +93,20 @@ data:
           "namespaces": [
             "headlamp"
           ]
+        },
+        {
+          "subjects": [
+            "platform-admin"
+          ],
+          "roles": [
+            "platform-admin"
+          ],
+          "clusters": [
+            "bridge"
+          ],
+          "namespaces": [
+            "*"
+          ]
         }
       ]
     }
@@ -103,6 +117,21 @@ data:
         "role": "viewer"
       }
     ]
+  # Per-username roles, because the platform AccessPolicy can bind a cluster-wide
+  # role to a user instead of a group. An empty array means "no subject binding".
+  subject-roles.json: |
+    [
+      {
+        "subject": "platform-admin",
+        "role": "platform-admin"
+      }
+    ]
+  # Gatus carries only group/name labels, so the reviewed ownership map is what
+  # lets a namespace-scoped report include a check instead of reporting the whole
+  # availability section as unsupported. An empty array means "no check is
+  # attributed", which is the honest default.
+  endpoint-scopes.json: |
+    []
 ---
 # Source: sre-reports/templates/resources.yaml
 apiVersion: v1
@@ -146,7 +175,7 @@ spec:
         app.kubernetes.io/name: sre-reports
         app.kubernetes.io/part-of: sre-platform
       annotations:
-        checksum/policy: a59eec136cf037a40559656ad11401e5810bee5d20536050abf23136a489fad7
+        checksum/policy: 19a6ac767409c458eb7db35cef3b94cd287e1c55042407f427ff69ed52cbce7e
     spec:
       serviceAccountName: sre-reports
       automountServiceAccountToken: false
@@ -161,13 +190,15 @@ spec:
           type: RuntimeDefault
       containers:
         - name: api
-          image: "ghcr.io/dawid-koldras-home/sre-platform-sre-reports-api@sha256:61d2a71976befd9613e27a8b0fa0bb9a00a94214bd532ff6e0aa36e5c38fa30a"
+          image: "ghcr.io/dawid-koldras-home/sre-platform-sre-reports-api@sha256:c6b167da7dc9a6a09ded0892b403539cdcd09e2bd5d21b96d9e207c960d47c16"
           imagePullPolicy: IfNotPresent
           args:
             - -addr=:8080
             - -tenant=sre-tools
             - -policy=/etc/sre-reports/policy.json
             - -group-role-map=/etc/sre-reports/group-roles.json
+            - -subject-role-map=/etc/sre-reports/subject-roles.json
+            - -endpoint-scopes=/etc/sre-reports/endpoint-scopes.json
             - -user-header=Remote-User
             - -groups-header=Remote-Groups
             - -prometheus-url=http://prometheus-server.prometheus.svc.cluster.local:80
@@ -216,6 +247,10 @@ spec:
                 path: policy.json
               - key: group-roles.json
                 path: group-roles.json
+              - key: subject-roles.json
+                path: subject-roles.json
+              - key: endpoint-scopes.json
+                path: endpoint-scopes.json
         # The source tree is read-only and the binary writes nothing, but /tmp is
         # mounted bounded so a process that needs a temporary path cannot fail a
         # read-only root filesystem in an unexplained way.

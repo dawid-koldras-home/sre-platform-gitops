@@ -6042,7 +6042,9 @@ data:
     const SUMMARY_STATS = [
       { id: 'availability.ratio', label: 'Observed check availability', unit: 'percent', lowerIsBetter: false },
       { id: 'availability.failure_intervals', label: 'Failure periods', unit: 'count', lowerIsBetter: true },
-      { id: 'workloads.ready_ratio', label: 'Ready replicas', unit: 'percent', lowerIsBetter: false },
+      // Ready and desired replicas stay in the workload diagnostics block: they are
+      // a snapshot of one measured instant, and promoting them into the KPI summary
+      // would invite comparing them with a period figure.
       { id: 'workloads.restarts', label: 'Container restarts', unit: 'count', lowerIsBetter: true },
       { id: 'workloads.cpu_request_utilization', label: 'CPU usage against requests', unit: 'percent' },
       { id: 'workloads.memory_request_utilization', label: 'Memory usage against requests', unit: 'percent' }
@@ -6476,6 +6478,472 @@ data:
       return formatInstant(report.generatedAt, report.timeZone || 'UTC');
     }
 
+      // ---- src/primary.js ----
+    // The primary observations the report page leads with.
+    //
+    // The TASK-253 document already selects four aligned peaks: cluster CPU, cluster
+    // memory, the highest CPU one pod used and the highest memory one pod used. This
+    // module only *reads* them. It never re-derives a peak from the series, never
+    // adds independent per-container or per-node maxima, and never invents a value
+    // for a statistic the report did not return — an absent statistic is omitted,
+    // not rendered as zero.
+    //
+    // The timestamp is a presentation of the report's own evidence: the structured
+    // `capturedAt` when the contract supplies one, otherwise the UTC instant the
+    // statistic's `note` already states. When neither is present the row shows no
+    // time at all, because a fabricated instant is worse than none.
+    //
+    // Everything here is a pure function of the report document: no DOM, no network,
+    // no clock. That is what lets the page's arithmetic be tested without a browser.
+
+
+    const PRIMARY_EM_DASH = '\u2014';
+
+    // Render order. The cluster pair leads, and the two labelled workload totals sit
+    // between the cluster pair and the pod pair: they are present only when the node
+    // source produced no cluster figure, so an installation without node metrics
+    // still leads with a whole-scope total and never with a fabricated cluster one.
+    const PRIMARY_DEFINITIONS = [
+      { id: 'primary.cluster_cpu_peak', role: 'cluster', measure: 'cpu' },
+      { id: 'primary.cluster_memory_peak', role: 'cluster', measure: 'memory' },
+      { id: 'primary.workload_cpu_total_peak', role: 'workload_total', measure: 'cpu' },
+      { id: 'primary.workload_memory_total_peak', role: 'workload_total', measure: 'memory' },
+      { id: 'primary.pod_cpu_peak', role: 'pod', measure: 'cpu' },
+      { id: 'primary.pod_memory_peak', role: 'pod', measure: 'memory' }
+    ];
+
+    const CLUSTER_SERIES_BY_UNIT = {
+      cores: { id: 'cluster.cpu.usage', measure: 'cpu' },
+      bytes: { id: 'cluster.memory.used', measure: 'memory' }
+    };
+
+    const MEASURE_BY_UNIT = {
+      cores: 'CPU',
+      bytes: 'Memory',
+      count: 'Count',
+      percent: 'Percent',
+      ratio: 'Ratio',
+      seconds: 'Latency'
+    };
+
+    const NOTE_INSTANT = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/;
+
+    function numericValue(wrapper) {
+      if (!wrapper || wrapper.value === null || wrapper.value === undefined) {
+        return null;
+      }
+      return Number.isFinite(wrapper.value) ? wrapper.value : null;
+    }
+
+    /**
+     * Read one instant from a statistic's note.
+     *
+     * The note is prose, so only the exact RFC 3339 UTC instant the Go renderer
+     * writes is accepted. Anything else yields null, and the page then shows the
+     * note text instead of a time.
+     */
+    function instantFromNote(note) {
+      if (typeof note !== 'string') {
+        return null;
+      }
+      const match = NOTE_INSTANT.exec(note);
+      if (!match) {
+        return null;
+      }
+      const parsed = new Date(match[0]);
+      if (Number.isNaN(parsed.getTime())) {
+        return null;
+      }
+      return parsed.toISOString().replace(/\.\d{3}Z$/, 'Z');
+    }
+
+    function instantFromCaptured(capturedAt) {
+      if (typeof capturedAt !== 'string' || capturedAt === '') {
+        return null;
+      }
+      const parsed = new Date(capturedAt);
+      if (Number.isNaN(parsed.getTime())) {
+        return null;
+      }
+      return parsed.toISOString().replace(/\.\d{3}Z$/, 'Z');
+    }
+
+    /** Format a measurement resolution, for example 300 seconds as "5 min step". */
+    function formatResolution(seconds) {
+      if (!Number.isFinite(seconds) || seconds <= 0) {
+        return '';
+      }
+      if (seconds % 3600 === 0) {
+        return `${seconds / 3600} h step`;
+      }
+      if (seconds % 60 === 0) {
+        return `${seconds / 60} min step`;
+      }
+      return `${seconds} s step`;
+    }
+
+    function reportScope(report) {
+      const scope = report && report.scope ? report.scope : {};
+      return {
+        mode: scopeMode(report),
+        tenant: typeof scope.tenant === 'string' ? scope.tenant : '',
+        cluster: typeof scope.cluster === 'string' ? scope.cluster : '',
+        namespaces: Array.isArray(scope.namespaces) ? scope.namespaces.slice() : [],
+        workload: typeof scope.workload === 'string' ? scope.workload : '',
+        service: typeof scope.service === 'string' ? scope.service : ''
+      };
+    }
+
+    /**
+     * Whether the report carries an aligned cluster figure.
+     *
+     * A cluster peak stat exists only for a cluster-wide report whose node source
+     * answered, so its presence — and nothing else — decides the mode. A namespace
+     * report never renders a cluster figure, even when the strings "cluster" appear
+     * elsewhere in the document.
+     */
+    function scopeMode(report) {
+      const index = statIndex(report);
+      for (const id of ['primary.cluster_cpu_peak', 'primary.cluster_memory_peak']) {
+        const entry = index[id];
+        if (entry && numericValue(entry.stat && entry.stat.value) !== null) {
+          return 'cluster';
+        }
+      }
+      return 'namespace';
+    }
+
+    /** Console links for one pod's namespace, omitted when they cannot be built. */
+    function subjectLinks(report, subject) {
+      if (!subject || subject.namespace === '') {
+        return [];
+      }
+      const cluster = report && report.scope && typeof report.scope.cluster === 'string' ? report.scope.cluster : '';
+      const namespace = encodeURIComponent(subject.namespace);
+      const links = [];
+      const pods = clusterScopedPath(cluster, `/pods?namespace=${namespace}`);
+      if (pods !== '') {
+        links.push({ id: 'pods', label: `Pods in ${subject.namespace}`, href: pods });
+      }
+      const deployments = clusterScopedPath(cluster, `/deployments?namespace=${namespace}`);
+      if (deployments !== '') {
+        links.push({ id: 'deployments', label: `Deployments in ${subject.namespace}`, href: deployments });
+      }
+      return links;
+    }
+
+    function observationOf(report, definition, stat) {
+      const captured = instantFromCaptured(stat.capturedAt);
+      const fromNote = captured === null ? instantFromNote(stat.note) : null;
+      const subject =
+        stat.subject && (stat.subject.namespace || stat.subject.pod)
+          ? {
+              namespace: typeof stat.subject.namespace === 'string' ? stat.subject.namespace : '',
+              pod: typeof stat.subject.pod === 'string' ? stat.subject.pod : '',
+              workload: typeof stat.subject.workload === 'string' ? stat.subject.workload : ''
+            }
+          : null;
+      const note = typeof stat.note === 'string' ? stat.note : '';
+      return {
+        id: stat.id,
+        role: definition.role,
+        measure: definition.measure,
+        label: typeof stat.label === 'string' && stat.label !== '' ? stat.label : definition.id,
+        value: numericValue(stat.value),
+        display: formatValue(numericValue(stat.value), stat.unit),
+        unit: stat.unit,
+        timestamp: captured !== null ? captured : fromNote,
+        timestampSource: captured !== null ? 'capturedAt' : fromNote !== null ? 'note' : 'none',
+        note,
+        resolutionSeconds: Number.isFinite(stat.resolutionSeconds) ? stat.resolutionSeconds : null,
+        resolution: formatResolution(stat.resolutionSeconds),
+        subject,
+        scope: reportScope(report),
+        links: subjectLinks(report, subject)
+      };
+    }
+
+    /**
+     * The ordered primary observations.
+     *
+     * A statistic is included only when its section is readable and it carries a real
+     * value. A statistic with an unknown confidence, a null value or a failed section
+     * is omitted, so the page never presents an unmeasured number as a peak.
+     */
+    function primaryObservations(report) {
+      if (!report) {
+        return [];
+      }
+      const index = statIndex(report);
+      const states = {};
+      for (const section of sectionsOf(report)) {
+        states[section.id] = section.state;
+      }
+      const observations = [];
+      for (const definition of PRIMARY_DEFINITIONS) {
+        const entry = index[definition.id];
+        if (!entry || !entry.stat) {
+          continue;
+        }
+        const stat = entry.stat;
+        if (numericValue(stat.value) === null) {
+          continue;
+        }
+        if (stat.confidence === 'unknown') {
+          continue;
+        }
+        const state = states[entry.section];
+        if (state !== 'available' && state !== 'partial') {
+          continue;
+        }
+        observations.push(observationOf(report, definition, stat));
+      }
+      return observations;
+    }
+
+    function podFromLabel(label, namespace) {
+      if (typeof label !== 'string') {
+        return '';
+      }
+      const prefix = namespace + ' / ';
+      if (label.indexOf(prefix) !== 0) {
+        return '';
+      }
+      const pod = label.slice(prefix.length).trim();
+      return pod === '' || pod.indexOf(' / ') !== -1 ? '' : pod;
+    }
+
+    function peakInstantOf(points) {
+      let instant = null;
+      let peak = null;
+      for (const point of points) {
+        if (point.value === null) {
+          continue;
+        }
+        if (peak === null || point.value > peak) {
+          peak = point.value;
+          instant = point.timestamp;
+        }
+      }
+      return instant;
+    }
+
+    /**
+     * Ranked pod rows for the scoped table.
+     *
+     * Rows come from the two pod peaks and from every pod-attributed series the
+     * workloads section already publishes. A series without a namespace, or whose
+     * label does not name one pod, is not a pod row and is skipped. Rows are grouped
+     * by unit before they are ranked, because a CPU peak and a byte peak are not
+     * comparable and one combined ordering would imply they are.
+     */
+    function podRanking(report) {
+      if (!report) {
+        return [];
+      }
+      const rows = [];
+      const index = statIndex(report);
+      for (const definition of PRIMARY_DEFINITIONS) {
+        if (definition.role !== 'pod') {
+          continue;
+        }
+        const entry = index[definition.id];
+        if (!entry || !entry.stat || numericValue(entry.stat.value) === null) {
+          continue;
+        }
+        const stat = entry.stat;
+        const subject = stat.subject || {};
+        if (!subject.pod) {
+          continue;
+        }
+        const captured = instantFromCaptured(stat.capturedAt);
+        rows.push({
+          id: stat.id,
+          source: 'stat',
+          measure: MEASURE_BY_UNIT[stat.unit] || definition.measure,
+          label: typeof stat.label === 'string' ? stat.label : definition.id,
+          namespace: subject.namespace || '',
+          pod: subject.pod,
+          workload: subject.workload || '',
+          peak: numericValue(stat.value),
+          unit: stat.unit,
+          display: formatValue(numericValue(stat.value), stat.unit),
+          timestamp: captured !== null ? captured : instantFromNote(stat.note),
+          resolution: formatResolution(stat.resolutionSeconds)
+        });
+      }
+      const workloads = sectionsOf(report).find(section => section.id === 'workloads');
+      for (const series of (workloads && workloads.series) || []) {
+        const namespace = series.scope && typeof series.scope.namespace === 'string' ? series.scope.namespace : '';
+        if (namespace === '') {
+          continue;
+        }
+        const pod = podFromLabel(series.label, namespace);
+        if (pod === '') {
+          continue;
+        }
+        const points = seriesPoints(series);
+        const peak = seriesPeak(points);
+        if (peak === null) {
+          continue;
+        }
+        rows.push({
+          id: series.id,
+          source: 'series',
+          measure: MEASURE_BY_UNIT[series.unit] || 'Value',
+          label: series.label,
+          namespace,
+          pod,
+          workload: '',
+          peak,
+          unit: series.unit,
+          display: formatValue(peak, series.unit),
+          timestamp: peakInstantOf(points),
+          resolution: formatResolution(series.stepSeconds)
+        });
+      }
+      rows.sort((left, right) => {
+        if (left.unit !== right.unit) {
+          return left.unit < right.unit ? -1 : 1;
+        }
+        if (left.peak !== right.peak) {
+          return right.peak - left.peak;
+        }
+        return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+      });
+      return rows;
+    }
+
+    function clusterSeriesOf(report, id) {
+      const workloads = sectionsOf(report).find(section => section.id === 'workloads');
+      const series = (workloads && workloads.series) || [];
+      for (const candidate of series) {
+        if (candidate.id === id) {
+          return candidate;
+        }
+      }
+      return null;
+    }
+
+    /**
+     * One aligned cluster series, with the observed maximum marked.
+     *
+     * The marker is the highest point the series actually carries, selected from the
+     * same aligned points the chart draws. It is a reading of the data, not a second
+     * peak calculation: the report's own cluster peak statistic remains the number
+     * the page prints, and a namespace report returns null here.
+     */
+    function clusterChart(report, unit) {
+      if (scopeMode(report) !== 'cluster') {
+        return null;
+      }
+      const definition = CLUSTER_SERIES_BY_UNIT[unit];
+      if (!definition) {
+        return null;
+      }
+      const series = clusterSeriesOf(report, definition.id);
+      if (!series) {
+        return null;
+      }
+      const points = seriesPoints(series);
+      if (points.length === 0) {
+        return null;
+      }
+      let peakIndex = null;
+      let peakValue = null;
+      for (let index = 0; index < points.length; index += 1) {
+        const value = points[index].value;
+        if (value === null) {
+          continue;
+        }
+        if (peakValue === null || value > peakValue) {
+          peakValue = value;
+          peakIndex = index;
+        }
+      }
+      if (peakIndex === null) {
+        return null;
+      }
+      const coverage = series.coverage && Number.isFinite(series.coverage.value) ? series.coverage.value : null;
+      return {
+        id: series.id,
+        measure: definition.measure,
+        label: typeof series.label === 'string' && series.label !== '' ? series.label : definition.id,
+        unit: series.unit || unit,
+        points,
+        peakIndex,
+        peakValue,
+        peakDisplay: formatValue(peakValue, series.unit || unit),
+        stepSeconds: Number.isFinite(series.stepSeconds) ? series.stepSeconds : null,
+        observationCount: Number.isFinite(series.observationCount) ? series.observationCount : 0,
+        expectedCount: Number.isFinite(series.expectedCount) ? series.expectedCount : 0,
+        coverage,
+        coverageDisplay: coverage === null ? PRIMARY_EM_DASH : formatValue(coverage * 100, 'percent')
+      };
+    }
+
+    /**
+     * Positions for time-zone ticks along a chart.
+     *
+     * The returned indices address the same points array the chart draws, so a tick
+     * label sits over the instant it names. Labels are presentation only: the zone
+     * changes the text and never the data.
+     */
+    function chartTickPositions(points, timeZone, count) {
+      if (!Array.isArray(points) || points.length === 0) {
+        return [];
+      }
+      const wanted = Number.isFinite(count) && count > 0 ? count : 4;
+      const stride = Math.max(1, Math.floor(points.length / wanted));
+      const indices = [];
+      for (let index = 0; index < points.length; index += stride) {
+        indices.push(index);
+      }
+      if (indices[indices.length - 1] !== points.length - 1) {
+        indices.push(points.length - 1);
+      }
+      return indices.map(index => ({
+        index,
+        timestamp: points[index].timestamp,
+        label: formatInstant(points[index].timestamp, timeZone, true)
+      }));
+    }
+
+    /**
+     * Per-site availability rows from the availability section.
+     *
+     * The rows repeat the endpoint's own numbers. A partial-coverage endpoint keeps
+     * its own state, so the page can render it as a warning chip instead of green,
+     * and an empty list stays empty so the page can say so explicitly.
+     */
+    function endpointRows(report) {
+      const availability = sectionsOf(report).find(section => section.id === 'availability');
+      const endpoints = availability && Array.isArray(availability.endpoints) ? availability.endpoints : [];
+      return endpoints.map(endpoint => {
+        const uptime = numericValue(endpoint.uptime);
+        const coverage = numericValue(endpoint.coverage);
+        const latency = numericValue(endpoint.latencyP95);
+        return {
+          label: typeof endpoint.label === 'string' && endpoint.label !== '' ? endpoint.label : 'unnamed endpoint',
+          group: typeof endpoint.group === 'string' ? endpoint.group : '',
+          namespace: typeof endpoint.namespace === 'string' ? endpoint.namespace : '',
+          service: typeof endpoint.service === 'string' ? endpoint.service : '',
+          state: typeof endpoint.state === 'string' ? endpoint.state : 'unknown',
+          uptime,
+          uptimeDisplay: formatValue(uptime, 'percent'),
+          observed: Number.isFinite(endpoint.observed) ? endpoint.observed : 0,
+          expected: Number.isFinite(endpoint.expected) ? endpoint.expected : 0,
+          coverage,
+          coverageDisplay: coverage === null ? PRIMARY_EM_DASH : formatValue(coverage * 100, 'percent'),
+          downtimeIntervals: Number.isFinite(endpoint.downtimeIntervals) ? endpoint.downtimeIntervals : 0,
+          latencyP95: latency,
+          latencyDisplay: latency === null ? PRIMARY_EM_DASH : formatValue(latency, 'seconds'),
+          latencySamples: Number.isFinite(endpoint.latencySamples) ? endpoint.latencySamples : 0,
+          latestSample: instantFromCaptured(endpoint.latestSample)
+        };
+      });
+    }
+
       // ---- src/view.js ----
     // The SRE Reports page.
     //
@@ -6528,6 +6996,363 @@ data:
         color: toneColor(described.tone),
         variant: props.variant || 'outlined'
       });
+    }
+
+    // One aligned cluster series, drawn from the report's own points. A gap breaks
+    // the line instead of being interpolated, and the observed maximum is marked with
+    // a circle and its value so the chart and the tile above it cannot disagree.
+    function PrimaryChart(props) {
+      const chart = props.chart;
+      const points = chart.points;
+      const geometry = { width: 720, height: 150 };
+      const built = buildSeriesPaths(points, geometry);
+      const ticks = chartTickPositions(points, props.timeZone, 4);
+      if (built.paths.length === 0) {
+        return h(
+          Paper,
+          { variant: 'outlined', sx: { p: 2 } },
+          h(Typography, { variant: 'subtitle2' }, chart.label),
+          h(Typography, { variant: 'body2', color: 'text.secondary' }, 'No observed samples in this window.')
+        );
+      }
+      const peakTimestamp = points[chart.peakIndex].timestamp;
+      const peakX = built.x(Date.parse(peakTimestamp));
+      const peakY = built.y(chart.peakValue);
+      const marker = [
+        h('circle', {
+          key: 'peak-marker',
+          cx: peakX,
+          cy: peakY,
+          r: 4,
+          fill: 'currentColor'
+        }),
+        h(
+          'text',
+          {
+            key: 'peak-label',
+            x: Math.min(peakX + 8, geometry.width - 80),
+            y: Math.max(peakY - 8, 12),
+            fontSize: 11,
+            fill: 'currentColor'
+          },
+          `peak ${chart.peakDisplay}`
+        )
+      ];
+      const tickLabels = ticks.map((tick, index) =>
+        h(
+          'text',
+          {
+            key: `tick-${index}`,
+            x: built.x(Date.parse(tick.timestamp)),
+            y: geometry.height + 14,
+            fontSize: 11,
+            fill: 'currentColor',
+            opacity: 0.7,
+            textAnchor: index === 0 ? 'start' : index === ticks.length - 1 ? 'end' : 'middle'
+          },
+          tick.label
+        )
+      );
+      return h(
+        Paper,
+        { variant: 'outlined', sx: { p: 2 } },
+        h(
+          Box,
+          { sx: { display: 'flex', justifyContent: 'space-between', gap: 1, flexWrap: 'wrap' } },
+          h(Typography, { variant: 'subtitle2' }, chart.label),
+          h(Typography, { variant: 'caption', color: 'text.secondary' }, `peak ${chart.peakDisplay}`)
+        ),
+        h(
+          Box,
+          { sx: { width: '100%', overflowX: 'auto' } },
+          h(
+            'svg',
+            {
+              viewBox: `0 0 ${geometry.width} ${geometry.height + 18}`,
+              width: '100%',
+              height: 180,
+              role: 'img',
+              'aria-label':
+                `${chart.label}: ${chart.observationCount} observed of ${chart.expectedCount} intervals, ` +
+                `peak ${chart.peakDisplay} at ${formatInstant(peakTimestamp, props.timeZone)}`
+            },
+            built.paths.map((path, index) =>
+              h('path', {
+                key: `primary-path-${index}`,
+                d: path,
+                fill: 'none',
+                stroke: 'currentColor',
+                strokeWidth: 1.5,
+                strokeLinejoin: 'round',
+                strokeLinecap: 'round'
+              })
+            ),
+            marker,
+            tickLabels
+          )
+        ),
+        h(
+          Typography,
+          { variant: 'caption', color: 'text.secondary', component: 'div', sx: { mt: 1 } },
+          `${chart.observationCount} observed / ${chart.expectedCount} intervals` +
+            (chart.coverage === null ? '' : ` (${chart.coverageDisplay} of instants summed every observed node)`) +
+            (chart.stepSeconds ? ` · ${formatResolution(chart.stepSeconds)}` : '') +
+            (chart.coverage !== null && chart.coverage < 1
+              ? ' · a missing node or scrape gap lowers this coverage; it is never counted as zero usage'
+              : '')
+        ),
+        h(
+          'details',
+          { style: { marginTop: 8 } },
+          h('summary', { style: { cursor: 'pointer' } }, 'Table view'),
+          h(
+            Table,
+            { size: 'small' },
+            h(TableHead, null, h(TableRow, null, h(TableCell, null, 'Time'), h(TableCell, { align: 'right' }, 'Value'))),
+            h(
+              TableBody,
+              null,
+              seriesTable(chart.points, chart.unit, 12).map((entry, index) =>
+                h(
+                  TableRow,
+                  { key: `primary-sample-${index}` },
+                  h(TableCell, null, formatInstant(entry.timestamp, props.timeZone)),
+                  h(TableCell, { align: 'right' }, entry.value)
+                )
+              )
+            )
+          )
+        )
+      );
+    }
+
+    function PrimaryTile(props) {
+      const observation = props.observation;
+      const timeZone = props.timeZone;
+      const meta = [];
+      if (observation.timestamp) {
+        meta.push(formatInstant(observation.timestamp, timeZone));
+      } else if (observation.note) {
+        meta.push(observation.note);
+      }
+      if (observation.resolution) {
+        meta.push(observation.resolution);
+      }
+      return h(
+        Paper,
+        { variant: 'outlined', sx: { p: 1.5, minWidth: 210, flex: '1 1 210px' }, component: 'article' },
+        h(Typography, { variant: 'caption', color: 'text.secondary', component: 'div' }, observation.label),
+        h(Typography, { variant: 'h5', component: 'div' }, observation.display),
+        meta.length > 0
+          ? h(Typography, { variant: 'caption', color: 'text.secondary', component: 'div' }, meta.join(' · '))
+          : null,
+        observation.subject
+          ? h(
+              Typography,
+              { variant: 'caption', component: 'div', sx: { mt: 0.5 } },
+              [
+                observation.subject.namespace,
+                observation.subject.pod,
+                observation.subject.workload ? `workload ${observation.subject.workload}` : ''
+              ]
+                .filter(part => part !== '')
+                .join(' · ')
+            )
+          : null,
+        observation.links.length > 0
+          ? h(
+              Box,
+              { sx: { display: 'flex', gap: 1, flexWrap: 'wrap', mt: 0.5 } },
+              observation.links.map(link =>
+                h(Link, { key: link.id, href: link.href, variant: 'caption' }, link.label)
+              )
+            )
+          : null
+      );
+    }
+
+    // The four observations the report leads with, the two aligned cluster charts of
+    // the same data, and — for a namespace scope, which never receives a cluster
+    // figure — the clearly labelled ranked pod table instead.
+    function PrimaryObservations(props) {
+      const report = props.report;
+      const observations = primaryObservations(report);
+      const mode = scopeMode(report);
+      const charts =
+        mode === 'cluster'
+          ? [clusterChart(report, 'cores'), clusterChart(report, 'bytes')].filter(chart => chart !== null)
+          : [];
+      const pods = mode === 'cluster' ? [] : podRanking(report);
+      if (observations.length === 0 && charts.length === 0 && pods.length === 0) {
+        return null;
+      }
+      return h(
+        Box,
+        { component: 'section', sx: { mb: 3 }, 'aria-label': 'Primary observations' },
+        h(Typography, { variant: 'h6', component: 'h2' }, 'Primary observations'),
+        h(
+          Typography,
+          { variant: 'caption', color: 'text.secondary', component: 'div', sx: { mb: 1 } },
+          mode === 'cluster'
+            ? 'Each peak is selected from one aligned instant: a pod value sums its own containers, a cluster value sums the nodes observed at that moment. The CPU and memory leaders need not be the same object or the same instant.'
+            : 'This report is namespace scoped, so no cluster figure is shown. Each peak is selected from one aligned instant over the authorized scope.'
+        ),
+        h(
+          Box,
+          { sx: { display: 'flex', gap: 2, flexWrap: 'wrap' } },
+          observations.map(observation => h(PrimaryTile, { key: observation.id, observation, timeZone: props.timeZone }))
+        ),
+        charts.length > 0
+          ? h(
+              Box,
+              { sx: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 2, mt: 2 } },
+              charts.map(chart => h(PrimaryChart, { key: chart.id, chart, timeZone: props.timeZone }))
+            )
+          : null,
+        pods.length > 0
+          ? h(
+              Box,
+              { sx: { mt: 2 } },
+              h(Typography, { variant: 'subtitle2', component: 'h3' }, 'Scope totals (namespace scope)'),
+              h(
+                Typography,
+                { variant: 'caption', color: 'text.secondary', component: 'div', sx: { mb: 0.5 } },
+                'Ranked within one unit: a CPU peak and a byte peak are not comparable, so they are never ordered against each other.'
+              ),
+              h(
+                TableContainer,
+                null,
+                h(
+                  Table,
+                  { size: 'small' },
+                  h(
+                    TableHead,
+                    null,
+                    h(
+                      TableRow,
+                      null,
+                      h(TableCell, null, 'Measure'),
+                      h(TableCell, null, 'Namespace / pod'),
+                      h(TableCell, null, 'Workload'),
+                      h(TableCell, { align: 'right' }, 'Peak'),
+                      h(TableCell, null, 'Peak time')
+                    )
+                  ),
+                  h(
+                    TableBody,
+                    null,
+                    pods.map(row =>
+                      h(
+                        TableRow,
+                        { key: row.id },
+                        h(TableCell, null, row.measure),
+                        h(TableCell, null, `${row.namespace} / ${row.pod}`),
+                        h(TableCell, null, row.workload || '—'),
+                        h(TableCell, { align: 'right' }, row.display),
+                        h(TableCell, null, row.timestamp ? formatInstant(row.timestamp, props.timeZone) : '—')
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          : null
+      );
+    }
+
+    function EndpointTimeline({ points, timeZone }) {
+      if (!points?.length) return null;
+      const groups = Math.min(points.length, 48);
+      const bins = Array.from({ length: groups }, (_, index) => {
+        const chunk = points.slice(Math.floor(index * points.length / groups), Math.floor((index + 1) * points.length / groups));
+        const measured = chunk.filter(point => Number.isFinite(point.value));
+        const failed = measured.filter(point => point.value < 0.5).length;
+        const label = failed ? 'Failure observed' : measured.length === 0 ? 'No data'
+          : measured.length < chunk.length ? 'Incomplete observations' : 'Passing';
+        const color = failed ? 'error.main' : !measured.length ? 'action.disabled' :
+          measured.length < chunk.length ? 'warning.main' : 'success.main';
+        return h(Box, { key: index, component: 'span', title: formatInstant(chunk[0].timestamp, timeZone) +
+          ' - ' + formatInstant(chunk[chunk.length - 1].timestamp, timeZone) + ': ' + label +
+          ' (' + measured.length + '/' + chunk.length + ' samples)',
+          sx: { flex: 1, height: 12, bgcolor: color } });
+      });
+      return h(Box, { role: 'img', 'aria-label': 'Gatus check history from oldest to newest; uptime and coverage are shown in this row.',
+        sx: { display: 'flex', gap: '1px', minWidth: 140, maxWidth: 280, mt: 0.75 } }, bins);
+    }
+
+    function EndpointTable(props) {
+      const rows = endpointRows(props.report);
+      if (rows.length === 0) {
+        return h(
+          Typography,
+          { variant: 'body2', color: 'text.secondary', sx: { mt: 1 } },
+          'No per-site endpoint summary was returned for this window; the section total above is not attributed to any site.'
+        );
+      }
+      return h(
+        Box,
+        { sx: { mt: 1 } },
+        h(Typography, { variant: 'h6', component: 'h2' }, 'Website availability'),
+        h(Typography, { variant: 'caption', color: 'text.secondary' },
+          'Gatus history, oldest to newest: green passing, red failure, amber partial, gray unobserved.'),
+        h(
+          TableContainer,
+          null,
+          h(
+            Table,
+            { size: 'small' },
+            h(
+              TableHead,
+              null,
+              h(
+                TableRow,
+                null,
+                h(TableCell, null, 'Site'),
+                h(TableCell, null, 'State'),
+                h(TableCell, { align: 'right' }, 'Observed uptime'),
+                h(TableCell, { align: 'right' }, 'Downtime periods'),
+                h(TableCell, { align: 'right' }, 'Latency p95'),
+                h(TableCell, { align: 'right' }, 'Coverage')
+              )
+            ),
+            h(
+              TableBody,
+              null,
+              rows.map(row =>
+                h(
+                  TableRow,
+                  { key: row.label },
+                  h(
+                    TableCell,
+                    null,
+                    row.label,
+                    h(EndpointTimeline, { points: props.series?.find(item => item.kind === 'availability' && item.label === row.label)?.points,
+                      timeZone: props.timeZone }),
+                    row.namespace || row.service
+                      ? h(
+                          Typography,
+                          { variant: 'caption', color: 'text.secondary', component: 'div' },
+                          [row.namespace, row.service].filter(part => part !== '').join(' · ')
+                        )
+                      : null
+                  ),
+                  h(TableCell, null, h(StateChip, { state: row.state })),
+                  h(TableCell, { align: 'right' }, row.uptimeDisplay),
+                  h(TableCell, { align: 'right' }, String(row.downtimeIntervals)),
+                  h(TableCell, { align: 'right' }, row.latencyDisplay),
+                  h(
+                    TableCell,
+                    { align: 'right' },
+                    row.coverage === null
+                      ? '—'
+                      : `${row.coverageDisplay} (${row.observed}/${row.expected})`
+                  )
+                )
+              )
+            )
+          )
+        )
+      );
     }
 
     function Chart(props) {
@@ -6718,6 +7543,7 @@ data:
               )
             )
           : null,
+        section.id === 'availability' ? h(EndpointTable, { report: props.report, timeZone: props.timeZone, series: section.series }) : null,
         (section.intervals || []).length > 0
           ? h(
               Box,
@@ -6839,70 +7665,13 @@ data:
       );
     }
 
-    function FilterBar(props) {
-      const filters = props.filters;
-      return h(
-        Paper,
-        { variant: 'outlined', sx: { p: 2, mb: 2 }, component: 'form', 'aria-label': 'Report filters' },
-        h(
-          Box,
-          { sx: { display: 'flex', gap: 2, flexWrap: 'wrap', alignItems: 'center' } },
-          h(
-            TextField,
-            {
-              select: true,
-              size: 'small',
-              label: 'Window',
-              value: filters.window,
-              onChange: event => props.onChange({ window: event.target.value }),
-              sx: { minWidth: 140 }
-            },
-            WINDOWS.map(window => h(MenuItem, { key: window.id, value: window.id }, window.label))
-          ),
-          h(TextField, {
-            size: 'small',
-            label: 'Time zone',
-            value: filters.timeZone,
-            onChange: event => props.onChange({ timeZone: event.target.value }),
-            sx: { minWidth: 200 },
-            helperText: 'IANA zone used for display only'
-          }),
-          h(TextField, {
-            size: 'small',
-            label: 'Namespaces',
-            value: filters.namespaces,
-            onChange: event => props.onChange({ namespaces: event.target.value }),
-            sx: { minWidth: 200 },
-            helperText: 'Comma separated; empty means the authorized scope'
-          }),
-          h(TextField, {
-            size: 'small',
-            label: 'Workload',
-            value: filters.workload,
-            onChange: event => props.onChange({ workload: event.target.value }),
-            sx: { minWidth: 160 }
-          }),
-          h(TextField, {
-            size: 'small',
-            label: 'Service or site',
-            value: filters.service,
-            onChange: event => props.onChange({ service: event.target.value }),
-            sx: { minWidth: 160 }
-          }),
-          h(
-            FormControlLabel,
-            {
-              control: h(Switch, {
-                checked: filters.compare,
-                onChange: event => props.onChange({ compare: event.target.checked }),
-                inputProps: { 'aria-label': 'Compare with the previous period' }
-              }),
-              label: 'Compare'
-            }
-          ),
-          h(Button, { variant: 'contained', onClick: props.onRefresh, disabled: props.loading }, props.loading ? 'Loading…' : 'Refresh')
-        )
-      );
+    function FilterBar({ filters, onChange }) {
+      return h(Box, { sx: { mb: 2 } },
+        h(TextField, {
+          select: true, size: 'small', label: 'Reporting period', value: filters.window,
+          onChange: event => onChange({ window: event.target.value }),
+          sx: { minWidth: 160 }
+        }, WINDOWS.map(window => h(MenuItem, { key: window.id, value: window.id }, window.label))));
     }
 
     function Summary(props) {
@@ -6931,6 +7700,10 @@ data:
             (report.scope.service ? ` · service ${report.scope.service}` : '')
         ),
         h(Typography, { variant: 'caption', color: 'text.secondary', component: 'div' }, `Generated ${describedFreshness(report)} · catalog ${report.catalogVersion}`),
+        // The primary observations sit above the KPI summary: they are the four
+        // aligned peaks the report exists to lead with, and the summary rows below
+        // are the supporting period statistics.
+        props.children || null,
         h(
           Box,
           { sx: { display: 'flex', gap: 2, flexWrap: 'wrap', mt: 2 } },
@@ -7052,7 +7825,7 @@ data:
         namespaces: '',
         workload: '',
         service: '',
-        compare: false
+        compare: true
       });
       const [state, setState] = useState({ status: 'idle', report: null, error: null });
       const sequence = useRef(0);
@@ -7109,9 +7882,7 @@ data:
       const onChange = useCallback(patch => {
         setFilters(previous => Object.assign({}, previous, patch));
       }, []);
-      const onRefresh = useCallback(() => {
-        load(filters);
-      }, [load, filters]);
+
 
       const report = state.report;
       const timeZone = report ? report.timeZone || filters.timeZone : filters.timeZone;
@@ -7159,7 +7930,7 @@ data:
       return h(
         Box,
         { sx: { p: 2, maxWidth: 1200, width: '100%', mx: 'auto' } },
-        h(FilterBar, { filters, onChange, onRefresh, loading: state.status === 'loading' }),
+        h(FilterBar, { filters, onChange }),
         state.status === 'error' && state.error
           ? h(
               Alert,
@@ -7179,7 +7950,8 @@ data:
           ? h(
               Box,
               null,
-              h(Summary, { report, rows, overallState: overallState(report) }),
+              h(Summary, { report, rows, overallState: overallState(report) },
+                h(PrimaryObservations, { report, timeZone })),
               h(WorkloadOverview, { report }),
               h(Findings, {
                 observations: findings.observations,
@@ -7187,7 +7959,7 @@ data:
                 describeEvidence: finding => describeEvidence(finding, evidence)
               }),
               sections.filter(section => ['available', 'partial', 'stale'].includes(section.state)).map(section =>
-                h(SectionView, { key: section.id, section, rows: rankedBySection[section.id] || [], timeZone })),
+                h(SectionView, { key: section.id, section, report, rows: rankedBySection[section.id] || [], timeZone })),
               h('details', { style: { marginBottom: 16 } },
                 h('summary', { style: { cursor: 'pointer' } }, 'Data coverage and limitations'),
                 sections.filter(section => !['available', 'partial', 'stale'].includes(section.state)).map(section =>
@@ -7248,15 +8020,15 @@ data:
   package.json: |
     {
       "name": "@sre-platform/headlamp-sre-reports",
-      "version": "0.1.2",
-      "description": "Read-only SRE period reports for the Headlamp operator console: availability, workloads, alerts and changes, with explicit coverage, retention and failure states",
+      "version": "0.1.3",
+      "description": "Read-only SRE period reports for the Headlamp operator console: aligned peak observations, availability, workloads, alerts and changes, with explicit coverage, retention and failure states",
       "private": true,
       "license": "Apache-2.0",
       "main": "src/view.js",
       "type": "module",
       "scripts": {
         "build": "node build.mjs",
-        "test": "node --test test/format.test.mjs test/report.test.mjs test/payload.test.mjs"
+        "test": "node --test test/format.test.mjs test/report.test.mjs test/primary.test.mjs test/payload.test.mjs"
       },
       "devDependencies": {
         "@kinvolk/headlamp-plugin": "0.13.1"
@@ -13836,8 +14608,9 @@ metadata:
 # Source: headlamp/templates/extra-manifests.yaml
 apiVersion: v1
 data:
-  inventory.json: '{"apiVersion":"sre.platform.io/v1alpha1","kind":"AccessPolicyInventory","customerId":"sre-tools","environment":"dev","contractID":"headlamp-rbac.sre.platform.io/v1alpha1","matrixDigest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","policyConfigured":true,"policyDigest":"e3ed6e9b25f379c69a59b4fa02c201d41ae65dad8b6c2affc517eb1fe057e26a","bindingsActive":true,"policySet":{"version":"v1alpha1","privilegeCeiling":["accessAdministrator","viewer"],"grants":[{"policy":"platform-read-only","subjectKind":"group","subjectName":"platform-operators","role":"viewer","scope":{"clusters":["lke643351"],"environments":["dev"],"namespaces":["access-change-api","argocd","authelia","cert-manager","cost-explorer","gatus","headlamp","holmes","ingress-nginx","kyverno","metrics-server","openbao","opencost","prometheus","synthetic-monitoring"],"clusterWide":false}},{"policy":"platform-admin-access-administrator","subjectKind":"user","subjectName":"platform-admin","subjectReason":"sole
-    access administrator for this installation","role":"accessAdministrator","scope":{"clusters":["lke643351"],"environments":["dev"],"clusterWide":true}}]},"editorEnabled":true,"mfaSelfServiceURL":"https://auth.172.105.93.230.nip.io","renderedObjects":[{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-access-change-api","namespace":"access-change-api","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-argocd","namespace":"argocd","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-authelia","namespace":"authelia","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-cert-manager","namespace":"cert-manager","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-cost-explorer","namespace":"cost-explorer","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-gatus","namespace":"gatus","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-headlamp","namespace":"headlamp","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-holmes","namespace":"holmes","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-ingress-nginx","namespace":"ingress-nginx","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-kyverno","namespace":"kyverno","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-metrics-server","namespace":"metrics-server","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-openbao","namespace":"openbao","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-opencost","namespace":"opencost","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-prometheus","namespace":"prometheus","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-synthetic-monitoring","namespace":"synthetic-monitoring","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"ClusterRole","name":"sre-acl-v1alpha1-viewer-cluster","namespace":"","rules":[{"verbs":["get","list"],"apiGroups":[""],"resources":["namespaces"]},{"verbs":["get","list"],"apiGroups":[""],"resources":["nodes","persistentvolumes"]},{"verbs":["get","list"],"apiGroups":["storage.k8s.io"],"resources":["storageclasses","csidrivers","csinodes","volumeattachments"]},{"verbs":["get","list"],"apiGroups":["scheduling.k8s.io"],"resources":["priorityclasses"]},{"verbs":["get","list"],"apiGroups":["networking.k8s.io"],"resources":["ingressclasses"]},{"verbs":["get","list"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gatewayclasses"]},{"verbs":["get","list"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshotclasses"]},{"verbs":["create"],"apiGroups":["authorization.k8s.io"],"resources":["selfsubjectaccessreviews","selfsubjectrulesreviews"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["nodes"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshotcontents"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["clusterroles","clusterrolebindings"]},{"verbs":["get","list"],"apiGroups":["argoproj.io"],"resources":["appprojects"]},{"verbs":["get","list"],"apiGroups":["kyverno.io"],"resources":["clusterpolicies","clusterpolicyreports"]},{"verbs":["get","list"],"apiGroups":["reports.kyverno.io"],"resources":["policies"]},{"verbs":["get","list"],"apiGroups":["cert-manager.io"],"resources":["clusterissuers"]},{"verbs":["get","list"],"apiGroups":["apiextensions.crossplane.io"],"resources":["compositeresourcedefinitions","compositions"]},{"verbs":["get","list","watch"],"apiGroups":["storage.platform.io"],"resources":["xobjectbuckets"]},{"verbs":["get","list"],"apiGroups":["wgpolicyk8s.io"],"resources":["clusterpolicies","clusterpolicyreports"]},{"verbs":["get","list","watch"],"apiGroups":["s3.aws.upbound.io"],"resources":["buckets"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-02,R-COMMON-03,R-COMMON-04,R-COMMON-05,R-COMMON-06,R-COMMON-07,R-COMMON-18,R-COMMON-19,R-COMMON-20,R-COMMON-21,R-VIEW-02,R-VIEW-04,R-VIEW-06,R-VIEW-08,R-VIEW-10,R-VIEW-11,R-VIEW-12,R-VIEW-15,R-VIEW-17","platform.sre-platform.io/access-scope":"cluster"}}]}'
+  inventory.json: '{"apiVersion":"sre.platform.io/v1alpha1","kind":"AccessPolicyInventory","customerId":"sre-tools","environment":"dev","contractID":"headlamp-rbac.sre.platform.io/v1alpha1","matrixDigest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","policyConfigured":true,"policyDigest":"b390170870c1068b0dafe8bef5615b0a0d7aa0ca0b08a7d2d5fa126f6a71f1e7","bindingsActive":true,"policySet":{"version":"v1alpha1","privilegeCeiling":["accessAdministrator","viewer"],"grants":[{"policy":"platform-read-only","subjectKind":"group","subjectName":"platform-operators","role":"viewer","scope":{"clusters":["lke643351"],"environments":["dev"],"namespaces":["access-change-api","argocd","authelia","cert-manager","cost-explorer","gatus","headlamp","holmes","ingress-nginx","kyverno","metrics-server","openbao","opencost","prometheus","synthetic-monitoring"],"clusterWide":false}},{"policy":"platform-admin-access-administrator","subjectKind":"user","subjectName":"frybka","subjectReason":"access
+    administrator for this installation","role":"accessAdministrator","scope":{"clusters":["lke643351"],"environments":["dev"],"clusterWide":true}},{"policy":"platform-admin-access-administrator","subjectKind":"user","subjectName":"platform-admin","subjectReason":"access
+    administrator for this installation","role":"accessAdministrator","scope":{"clusters":["lke643351"],"environments":["dev"],"clusterWide":true}}]},"editorEnabled":true,"mfaSelfServiceURL":"https://auth.172.105.93.230.nip.io","renderedObjects":[{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-access-change-api","namespace":"access-change-api","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-argocd","namespace":"argocd","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-authelia","namespace":"authelia","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-cert-manager","namespace":"cert-manager","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-cost-explorer","namespace":"cost-explorer","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-gatus","namespace":"gatus","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-headlamp","namespace":"headlamp","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-holmes","namespace":"holmes","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-ingress-nginx","namespace":"ingress-nginx","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-kyverno","namespace":"kyverno","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-metrics-server","namespace":"metrics-server","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-openbao","namespace":"openbao","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-opencost","namespace":"opencost","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-prometheus","namespace":"prometheus","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"Role","name":"sre-acl-v1alpha1-viewer-ns-synthetic-monitoring","namespace":"synthetic-monitoring","rules":[{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["pods","pods/log","events","services","endpoints","persistentvolumeclaims","resourcequotas","limitranges","replicationcontrollers"]},{"verbs":["get","list","watch"],"apiGroups":["apps"],"resources":["deployments","statefulsets","daemonsets","replicasets"]},{"verbs":["get","list","watch"],"apiGroups":["batch"],"resources":["jobs","cronjobs"]},{"verbs":["get","list","watch"],"apiGroups":["autoscaling"],"resources":["horizontalpodautoscalers"]},{"verbs":["get","list","watch"],"apiGroups":["policy"],"resources":["poddisruptionbudgets"]},{"verbs":["get","list","watch"],"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"]},{"verbs":["get","list","watch"],"apiGroups":["networking.k8s.io"],"resources":["ingresses","networkpolicies"]},{"verbs":["get","list","watch"],"apiGroups":["coordination.k8s.io"],"resources":["leases"]},{"verbs":["get","list","watch"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gateways","httproutes","grpcroutes","tcproutes","tlsroutes","referencegrants"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["pods"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshots"]},{"verbs":["get","list","watch"],"apiGroups":[""],"resources":["configmaps"]},{"verbs":["get","list","watch"],"apiGroups":["argoproj.io"],"resources":["applications","applicationsets"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policies"]},{"verbs":["get","list","watch"],"apiGroups":["kyverno.io"],"resources":["policyexceptions"]},{"verbs":["get","list","watch"],"apiGroups":["cert-manager.io"],"resources":["certificates","issuers","orders","challenges"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["roles","rolebindings"]},{"verbs":["get","list","watch"],"apiGroups":["wgpolicyk8s.io"],"resources":["policies","policyreports"]},{"verbs":["get","list","watch"],"apiGroups":["acme.cert-manager.io"],"resources":["orders","challenges"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-01,R-COMMON-08,R-COMMON-09,R-COMMON-10,R-COMMON-11,R-COMMON-12,R-COMMON-13,R-COMMON-14,R-COMMON-15,R-COMMON-16,R-COMMON-17,R-VIEW-01,R-VIEW-03,R-VIEW-05,R-VIEW-07,R-VIEW-09,R-VIEW-13,R-VIEW-14,R-VIEW-16","platform.sre-platform.io/access-scope":"namespaced"}},{"kind":"ClusterRole","name":"sre-acl-v1alpha1-viewer-cluster","namespace":"","rules":[{"verbs":["get","list"],"apiGroups":[""],"resources":["namespaces"]},{"verbs":["get","list"],"apiGroups":[""],"resources":["nodes","persistentvolumes"]},{"verbs":["get","list"],"apiGroups":["storage.k8s.io"],"resources":["storageclasses","csidrivers","csinodes","volumeattachments"]},{"verbs":["get","list"],"apiGroups":["scheduling.k8s.io"],"resources":["priorityclasses"]},{"verbs":["get","list"],"apiGroups":["networking.k8s.io"],"resources":["ingressclasses"]},{"verbs":["get","list"],"apiGroups":["gateway.networking.k8s.io"],"resources":["gatewayclasses"]},{"verbs":["get","list"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshotclasses"]},{"verbs":["create"],"apiGroups":["authorization.k8s.io"],"resources":["selfsubjectaccessreviews","selfsubjectrulesreviews"]},{"verbs":["get","list"],"apiGroups":["metrics.k8s.io"],"resources":["nodes"]},{"verbs":["get","list","watch"],"apiGroups":["snapshot.storage.k8s.io"],"resources":["volumesnapshotcontents"]},{"verbs":["get","list"],"apiGroups":["rbac.authorization.k8s.io"],"resources":["clusterroles","clusterrolebindings"]},{"verbs":["get","list"],"apiGroups":["argoproj.io"],"resources":["appprojects"]},{"verbs":["get","list"],"apiGroups":["kyverno.io"],"resources":["clusterpolicies","clusterpolicyreports"]},{"verbs":["get","list"],"apiGroups":["reports.kyverno.io"],"resources":["policies"]},{"verbs":["get","list"],"apiGroups":["cert-manager.io"],"resources":["clusterissuers"]},{"verbs":["get","list"],"apiGroups":["apiextensions.crossplane.io"],"resources":["compositeresourcedefinitions","compositions"]},{"verbs":["get","list","watch"],"apiGroups":["storage.platform.io"],"resources":["xobjectbuckets"]},{"verbs":["get","list"],"apiGroups":["wgpolicyk8s.io"],"resources":["clusterpolicies","clusterpolicyreports"]},{"verbs":["get","list","watch"],"apiGroups":["s3.aws.upbound.io"],"resources":["buckets"]}],"annotations":{"platform.sre-platform.io/access-contract":"headlamp-rbac.sre.platform.io/v1alpha1","platform.sre-platform.io/access-matrix-digest":"sha256:9e80c7ddea574c8a927d1494f0f83207755ef31a5b2a12d2402a12faeb027141","platform.sre-platform.io/access-policies":"platform-read-only","platform.sre-platform.io/access-role":"viewer","platform.sre-platform.io/access-rule-ids":"R-COMMON-02,R-COMMON-03,R-COMMON-04,R-COMMON-05,R-COMMON-06,R-COMMON-07,R-COMMON-18,R-COMMON-19,R-COMMON-20,R-COMMON-21,R-VIEW-02,R-VIEW-04,R-VIEW-06,R-VIEW-08,R-VIEW-10,R-VIEW-11,R-VIEW-12,R-VIEW-15,R-VIEW-17","platform.sre-platform.io/access-scope":"cluster"}}]}'
 kind: ConfigMap
 metadata:
   labels:
@@ -17038,7 +17811,7 @@ spec:
   template:
     metadata:
       annotations:
-        sre.platform.io/headlamp-plugins-sha256: b8dad4c9da5fb528b255bdc3ffdabd517e634b02ada7c065564129b3c3952a4d
+        sre.platform.io/headlamp-plugins-sha256: 7a8068e20400d62869d4ced8e025376939e1fd7d5035c992d82069a72a95baff
       labels:
         app.kubernetes.io/name: headlamp
         app.kubernetes.io/instance: headlamp
