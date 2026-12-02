@@ -13831,7 +13831,7 @@ metadata:
     app.kubernetes.io/part-of: sre-platform
     app.kubernetes.io/component: headlamp-identity-bridge
 data:
-  allow-list.json: '{"users":["platform-admin"],"groups":["platform-operators"]}'
+  allow-list.json: '{"users":["frybka","platform-admin"],"groups":["platform-operators"]}'
 ---
 # Source: headlamp/templates/extra-manifests.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -13852,6 +13852,7 @@ rules:
 - apiGroups:
   - ""
   resourceNames:
+  - frybka
   - platform-admin
   resources:
   - users
@@ -13920,6 +13921,9 @@ roleRef:
   kind: ClusterRole
   name: cluster-admin
 subjects:
+- apiGroup: rbac.authorization.k8s.io
+  kind: User
+  name: frybka
 - apiGroup: rbac.authorization.k8s.io
   kind: User
   name: platform-admin

@@ -235,7 +235,7 @@ spec:
         app.kubernetes.io/name: access-change-api
         app.kubernetes.io/instance: access-change-api
       annotations:
-        sre.platform.io/config-checksum: "sha256:f7d4337656a7ca4e099d3855f28399b9f7009015834191a429e59471dd46636d"
+        sre.platform.io/config-checksum: "sha256:32950a4283089ccce560e3c9871fca817be8aed75785b46985cbf5a3bc3355bd"
     spec:
       serviceAccountName: access-change-api
       securityContext:
@@ -403,7 +403,10 @@ data:
           subjects:
           - kind: user
             name: platform-admin
-            reason: sole access administrator for this installation
+            reason: access administrator for this installation
+          - kind: user
+            name: frybka
+            reason: access administrator for this installation
         - name: platform-read-only
           role: viewer
           scope:
@@ -616,6 +619,7 @@ data:
                 digest: sha256:05046aedb19505ff632b21a1e3a7a9104371010587de1c7dd9ace1ea1f92b59b
               clusterAdminUsers:
               - platform-admin
+              - frybka
               dnsPeers:
               - namespaceSelector:
                   kubernetes.io/metadata.name: kube-system
@@ -689,6 +693,7 @@ data:
               - viewer
               subjects:
               - platform-admin
+              - frybka
             groupRoles:
             - group: platform-operators
               role: viewer

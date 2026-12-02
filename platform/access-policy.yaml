@@ -24,7 +24,10 @@ data:
         subjects:
           - kind: user
             name: platform-admin
-            reason: sole access administrator for this installation
+            reason: access administrator for this installation
+          - kind: user
+            name: frybka
+            reason: access administrator for this installation
         scope:
           clusters:
             - lke643351
