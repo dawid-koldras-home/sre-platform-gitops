@@ -5866,7 +5866,7 @@ data:
         error.message
       ];
       for (const candidate of candidates) {
-        if (typeof candidate === 'string' && candidate.trim() !== '' && candidate !== 'undefined') {
+        if (typeof candidate === 'string' && candidate.trim() !== '' && !/^[-: ]*(undefined|null)$/i.test(candidate.trim())) {
           return candidate.trim();
         }
       }
@@ -5893,12 +5893,12 @@ data:
         };
       }
       try {
-        const payload = await sameOriginRequest(entry.path, {
+        const payload = await sameOriginRequest(entry.path + "?" + query, {
           method: entry.method,
           isJSON: true,
           timeout: entry.timeoutMs,
           headers: { Accept: 'application/json' }
-        }, new URLSearchParams(query));
+        });
         if (!payload || typeof payload !== 'object' || payload.apiVersion === undefined) {
           return {
             ok: false,
@@ -7164,13 +7164,23 @@ data:
       );
     }
 
-    // Register the page once, at load time. The sidebar entry is bound to the route
-    // name so the console owns the icon and ordering.
-    registerSidebarEntry({ name: SIDEBAR_NAME, label: 'SRE Reports', url: ROUTE_PATH });
+    // Register the page once, at load time. The shape matches the other first-party
+    // plugins: `parent: null` keeps the entry at the sidebar root, `icon` is the
+    // console's iconify name, and `exact`/`keepMounted` keep a deep-linked URL and the
+    // page's filter state stable while the operator navigates away and back.
+    registerSidebarEntry({
+      parent: null,
+      name: SIDEBAR_NAME,
+      label: 'SRE Reports',
+      url: ROUTE_PATH,
+      icon: 'mdi:chart-timeline-variant'
+    });
     registerRoute({
       path: ROUTE_PATH,
       sidebar: SIDEBAR_NAME,
-      name: 'SRE Reports',
+      name: SIDEBAR_NAME,
+      exact: true,
+      keepMounted: true,
       component: () => h(SreReportsPage, null)
     });
 
@@ -7182,7 +7192,7 @@ data:
   package.json: |
     {
       "name": "@sre-platform/headlamp-sre-reports",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "description": "Read-only SRE period reports for the Headlamp operator console: availability, workloads, alerts and changes, with explicit coverage, retention and failure states",
       "private": true,
       "license": "Apache-2.0",
