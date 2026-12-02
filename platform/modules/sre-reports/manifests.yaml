@@ -81,7 +81,8 @@ data:
       "grants": [
         {
           "subjects": [
-            "platform-admin"
+            "platform-admin",
+            "frybka"
           ],
           "roles": [
             "viewer"
@@ -145,7 +146,7 @@ spec:
         app.kubernetes.io/name: sre-reports
         app.kubernetes.io/part-of: sre-platform
       annotations:
-        checksum/policy: 0f2dd2a419b9922b8a56092c66363014c2848c987208c2afe1a6fc1538cfd61f
+        checksum/policy: a59eec136cf037a40559656ad11401e5810bee5d20536050abf23136a489fad7
     spec:
       serviceAccountName: sre-reports
       automountServiceAccountToken: false
