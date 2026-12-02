@@ -10,10 +10,11 @@
       "kind": "onboarding",
       "delivery_key": "frybka:99354f5f187ffc76818c5f1744c9f38b1509e574",
       "applied_revision": "99354f5f187ffc76818c5f1744c9f38b1509e574",
-      "state": "pending",
+      "state": "sent",
       "attempts": 1,
       "created_at": "2026-12-02T09:40:16Z",
       "updated_at": "2026-12-02T09:40:16Z",
+      "sent_at": "2026-12-02T09:40:16Z",
       "message_id": "\u003c70a43eb6782b065bd4f19f39eee69741@sre-platform.invalid\u003e"
     },
     "platform-admin": {
