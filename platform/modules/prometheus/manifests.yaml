@@ -399,7 +399,7 @@ spec:
     - ReadWriteOnce
   resources:
     requests:
-      storage: "10Gi"
+      storage: "20Gi"
 ---
 # Source: prometheus/charts/kube-state-metrics/templates/role.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -1026,7 +1026,7 @@ spec:
           image: "quay.io/prometheus/prometheus:v3.13.1"
           imagePullPolicy: "IfNotPresent"
           args:
-            - --storage.tsdb.retention.time=7d
+            - --storage.tsdb.retention.time=62d
             - --config.file=/etc/config/prometheus.yml
             - --storage.tsdb.path=/data
             - --web.console.libraries=/etc/prometheus/console_libraries
