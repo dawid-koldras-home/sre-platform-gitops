@@ -7274,22 +7274,948 @@ data:
       }));
     }
 
+      // ---- src/briefing.js ----
+    // The reliability briefing: the report's editorial model.
+    //
+    // TASK-255 turns the SRE Reports page into a briefing an operator can read on
+    // paper. This module owns everything that is *derived*, and nothing that is
+    // drawn: it takes the TASK-253 `SREPeriodReport` document and produces the
+    // headline, the donut segments, the internal exceptions, the evidence-linked
+    // next checks, the endpoint scorecard rows and the capacity profile.
+    //
+    // Three rules shape every function here.
+    //
+    //   1. **No invented data.** A value the report did not publish stays null and
+    //      renders as an em dash. Nothing is defaulted to zero, and no cause, SLA
+    //      target or root cause is ever stated: the page reports what was observed.
+    //   2. **Probe failure is not an outage.** A monitoring source that stopped
+    //      answering is reported as a monitoring gap. Only an endpoint that a
+    //      working probe observed as failing is a customer-facing interruption.
+    //   3. **Authorization is unchanged.** Everything is read from the authorized
+    //      document the API already scoped. There is no cluster fallback, no global
+    //      aggregate and no query: a namespace-scoped report cannot reach a cluster
+    //      figure because the document does not carry one.
+    //
+    // The stylesheet below is the approved TASK-255 design, transcribed with every
+    // selector scoped under one root class. Scoping is not cosmetic: the Headlamp
+    // shell and this report share one document, and an unscoped `nav {}` or
+    // `h1 {}` rule would rewrite the console around the page.
+
+
+    /** The root class every rule in BRIEFING_CSS is scoped under. */
+    const BRIEFING_SCOPE = 'sre-reliability-briefing';
+
+    /** The id of the root element, used by the in-page navigation anchors. */
+    const BRIEFING_ROOT_ID = 'sre-briefing';
+
+    /** The audience buckets a scorecard row can belong to. */
+    const AUDIENCE_ALL = 'all';
+    const AUDIENCE_CUSTOMER = 'customer';
+    const AUDIENCE_INTERNAL = 'internal';
+    const AUDIENCE_OTHER = 'other';
+
+    const BRIEF_EM_DASH = '\u2014';
+
+    // ---------------------------------------------------------------------------
+    // Scoped stylesheet
+    // ---------------------------------------------------------------------------
+    //
+    // Transcribed from the approved TASK-255 reference. Every selector is prefixed
+    // with `.sre-reliability-briefing`, so nothing here can reach the console
+    // chrome or another route's print layout. `@page` is the one at-rule CSS cannot
+    // scope; it lives inside the print block and therefore only matters while this
+    // page is the printed document.
+    //
+    // No `@import`, no `url(...)` and no remote font: the design uses the system
+    // Segoe UI / Georgia / Consolas stacks, so the page makes no network request.
+    const BRIEFING_CSS = `
+    .sre-reliability-briefing{box-sizing:border-box;color:#172e39;background:#ebece7;font:15px/1.45 "Segoe UI",Arial,sans-serif}
+    .sre-reliability-briefing *,.sre-reliability-briefing *::before,.sre-reliability-briefing *::after{box-sizing:border-box}
+    .sre-reliability-briefing{--safe:#087365;--warn:#b44d38;--memory:#5545a1;--paper:#fffefa;--desk:#ebece7;--ink:#172e39;--ink-soft:#47616b;--rule:#aebdba;--focus:#ba3f83}
+    .sre-reliability-briefing nav{background:#102e38;color:#fff;padding:11px 16px;display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+    .sre-reliability-briefing nav strong{margin-right:auto}
+    .sre-reliability-briefing nav a{color:#eef6f4;text-decoration:none}
+    .sre-reliability-briefing nav a:hover{text-decoration:underline}
+    .sre-reliability-briefing button{background:#fff;border:1px solid #b6c5c6;border-radius:4px;padding:6px 11px;color:#163040;cursor:pointer;font:inherit}
+    .sre-reliability-briefing button[aria-pressed=true]{background:#143d46;color:#fff;border-color:#143d46}
+    .sre-reliability-briefing select,.sre-reliability-briefing input{font:inherit;padding:5px 7px;border:1px solid #b6c5c6;border-radius:4px;background:#fff;color:#163040}
+    .sre-reliability-briefing main{max-width:1120px;margin:auto}
+    .sre-reliability-briefing .sheet{background:var(--paper);padding:34px 46px;margin:18px 0;box-shadow:0 3px 14px #103d4610}
+    .sre-reliability-briefing .mast,.sre-reliability-briefing footer,.sre-reliability-briefing .legend{display:flex;align-items:center;justify-content:space-between;gap:12px}
+    .sre-reliability-briefing .mast{border-bottom:1px solid var(--rule);padding-bottom:12px;color:#44616a;font-weight:650}
+    .sre-reliability-briefing .brand{color:#113946}
+    .sre-reliability-briefing .brand i{display:inline-block;width:17px;height:12px;background:#d52b68;transform:skew(-22deg);margin-right:8px}
+    .sre-reliability-briefing .kicker{color:var(--safe);font-size:12px;font-weight:750;text-transform:uppercase;letter-spacing:1.6px;margin:23px 0 4px}
+    .sre-reliability-briefing h1,.sre-reliability-briefing h2{font:normal clamp(34px,4vw,58px)/1.07 Georgia,serif;letter-spacing:-1.6px;margin:8px 0 11px}
+    .sre-reliability-briefing h2{font-size:40px}
+    .sre-reliability-briefing h3{font-size:18px;margin:0 0 7px}
+    .sre-reliability-briefing .intro{font-size:18px;max-width:800px;color:#435d65;margin:8px 0 20px}
+    .sre-reliability-briefing .hero{background:#103b45;color:#fff;padding:24px 28px;display:grid;grid-template-columns:1fr auto;align-items:center;gap:20px}
+    .sre-reliability-briefing .hero h3{font:normal 30px/1.14 Georgia,serif;max-width:540px}
+    .sre-reliability-briefing .hero p{color:#d6e8e7;max-width:640px;margin:6px 0}
+    .sre-reliability-briefing .ring{width:128px;height:128px;border-radius:100%;display:grid;place-items:center;background:conic-gradient(#69cfac 0 75%,#ff987c 75% 75%)}
+    .sre-reliability-briefing .ring div{width:95px;height:95px;border-radius:100%;background:#103b45;display:grid;align-content:center;text-align:center;font-size:12px}
+    .sre-reliability-briefing .ring b{font-size:27px}
+    .sre-reliability-briefing .pair{display:grid;grid-template-columns:1fr 1fr;gap:22px}
+    .sre-reliability-briefing .tile{border-top:3px solid #08786d;padding:11px 0;margin-top:20px}
+    .sre-reliability-briefing .tile.warn{border-color:var(--warn)}
+    .sre-reliability-briefing .tile p,.sre-reliability-briefing .plot p{margin:3px 0;color:var(--ink-soft)}
+    .sre-reliability-briefing .v{font:normal 30px Georgia,serif}
+    .sre-reliability-briefing .box{margin-top:16px;background:#eef3f1;padding:13px 18px}
+    .sre-reliability-briefing .box p{margin:5px 0}
+    .sre-reliability-briefing .num{font-weight:750;color:#ad422f}
+    .sre-reliability-briefing .legend,.sre-reliability-briefing footer,.sre-reliability-briefing small{font-size:12px;color:#4c6570}
+    .sre-reliability-briefing footer{border-top:1px solid #c8d4d1;margin-top:20px;padding-top:9px}
+    .sre-reliability-briefing .filters{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+    .sre-reliability-briefing .legend{margin:10px 0;flex-wrap:wrap}
+    .sre-reliability-briefing .ok,.sre-reliability-briefing .bad{font-weight:750;color:#006756}
+    .sre-reliability-briefing .bad{color:#ad4131}
+    .sre-reliability-briefing .muted{color:#6a7f87}
+    .sre-reliability-briefing table{border-collapse:collapse;width:100%;font-size:14px}
+    .sre-reliability-briefing td,.sre-reliability-briefing th{padding:7px 8px;text-align:left;border-bottom:1px solid #dbe3df}
+    .sre-reliability-briefing th{color:#476069;font-weight:650;background:#eff3ef}
+    .sre-reliability-briefing td:first-child{font-weight:600}
+    .sre-reliability-briefing td b{font-variant-numeric:tabular-nums;font-weight:600}
+    .sre-reliability-briefing .bar{position:relative;display:inline-block;width:65px;height:7px;background:#e6ebe7;margin-right:8px;vertical-align:middle}
+    .sre-reliability-briefing .bar span{display:block;height:100%;background:var(--c,#08786d)}
+    .sre-reliability-briefing details{border-bottom:1px solid #d2dedb;padding:8px 0}
+    .sre-reliability-briefing summary{cursor:pointer;font-weight:600}
+    .sre-reliability-briefing svg{width:100%;display:block}
+    .sre-reliability-briefing svg text{font:11px Arial;fill:#52636d}
+    .sre-reliability-briefing .plot{padding:15px;background:#f2f6f2;border-top:3px solid #00796c}
+    .sre-reliability-briefing .plot.memory{background:#f4f2f8;border-color:var(--memory)}
+    .sre-reliability-briefing .plot svg{margin-top:13px}
+    .sre-reliability-briefing .big{font:normal 35px Georgia,serif}
+    .sre-reliability-briefing .caps{text-transform:uppercase;font-weight:700;letter-spacing:1px;font-size:12px}
+    .sre-reliability-briefing .leaders{margin-top:18px;display:grid;grid-template-columns:1fr 1fr;gap:22px}
+    .sre-reliability-briefing .leaders strong{font-family:Consolas,monospace;font-weight:600}
+    .sre-reliability-briefing .method{margin-top:15px;color:#51636b;font-size:13px}
+    .sre-reliability-briefing a:focus-visible,.sre-reliability-briefing button:focus-visible,.sre-reliability-briefing summary:focus-visible,.sre-reliability-briefing select:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+    .sre-reliability-briefing .jump{display:flex;gap:6px;flex-wrap:wrap}
+    .sre-reliability-briefing .jump a{color:#eef6f4}
+    .sre-reliability-briefing .nowrap{white-space:nowrap}
+    .sre-reliability-briefing{padding:0 12px 24px}
+    .sre-reliability-briefing .outcomes{list-style:none;padding:0;margin:12px 0 0;display:flex;flex-wrap:wrap;gap:8px 18px;font-size:13px;color:var(--ink-soft)}
+    .sre-reliability-briefing .outcomes li{display:flex;align-items:center;gap:6px}
+    .sre-reliability-briefing .swatch{width:10px;height:10px;border-radius:2px;display:inline-block;flex:none}
+    .sre-reliability-briefing .checks{list-style:none;padding:0;margin:8px 0 0}
+    .sre-reliability-briefing .checks li{padding:5px 0;border-bottom:1px solid #d2dedb}
+    .sre-reliability-briefing .checks li:last-child{border-bottom:0}
+    .sre-reliability-briefing .checks a{color:#0a5f56}
+    .sre-reliability-briefing .evidence{font-family:Consolas,monospace;font-size:12px;color:#5b6f77;margin-left:6px}
+    .sre-reliability-briefing .endpoint-detail{margin-top:6px}
+    .sre-reliability-briefing .endpoint-detail table{margin-top:6px}
+    .sre-reliability-briefing .sheets-note{font-size:13px;color:#51636b;margin:2px 0 0}
+    .sre-reliability-briefing .state-error{color:#ad4131;font-weight:600}
+    .sre-reliability-briefing .skip{position:absolute;left:-9999px}
+    .sre-reliability-briefing .skip:focus{position:static;left:auto;background:#fff;padding:4px 8px}
+    @media(max-width:740px){
+    .sre-reliability-briefing nav{gap:10px}
+    .sre-reliability-briefing .sheet{padding:21px 14px}
+    .sre-reliability-briefing .pair,.sre-reliability-briefing .leaders{grid-template-columns:1fr}
+    .sre-reliability-briefing .hero{grid-template-columns:1fr}
+    .sre-reliability-briefing .legend{align-items:flex-start}
+    .sre-reliability-briefing .scroll{overflow-x:auto}
+    .sre-reliability-briefing .mast{font-size:12px}
+    .sre-reliability-briefing .bar{display:none}
+    }
+    @page sreBriefing{size:A4 landscape;margin:10mm}
+    @media print{
+    .sre-reliability-briefing *{print-color-adjust:exact;-webkit-print-color-adjust:exact}
+    /* Print isolation. The console shell lives outside this plugin's scoped subtree,
+       so its navigation can only be hidden through a root class that this page adds to
+       <body> while it is mounted and removes when it unmounts. Every rule below is
+       gated on that class, so printing any other route is unaffected. */
+    body.sre-briefing-active{page:sreBriefing}
+    body.sre-briefing-active *{visibility:hidden}
+    body.sre-briefing-active .sre-reliability-briefing,body.sre-briefing-active .sre-reliability-briefing *{visibility:visible}
+    body.sre-briefing-active .sre-reliability-briefing{position:absolute;left:0;top:0;width:100%}
+    .sre-reliability-briefing{background:#fff;font-size:13px;color:#172e39}
+    .sre-reliability-briefing nav,.sre-reliability-briefing .interactive,.sre-reliability-briefing .filters{display:none!important}
+    .sre-reliability-briefing .screen-only{display:none!important}
+    .sre-reliability-briefing .sheet{padding:3mm 6mm;margin:0;box-shadow:none;break-after:page}
+    .sre-reliability-briefing .sheet:last-child{break-after:auto}
+    .sre-reliability-briefing #brief{zoom:.84}
+    .sre-reliability-briefing #capacity{break-after:auto}
+    .sre-reliability-briefing .mast{padding-bottom:6px}
+    .sre-reliability-briefing .kicker{margin-top:13px}
+    .sre-reliability-briefing h1{font-size:46px}
+    .sre-reliability-briefing h2{font-size:34px}
+    .sre-reliability-briefing .intro{font-size:15px;margin-bottom:12px}
+    .sre-reliability-briefing .hero{padding:16px 21px}
+    .sre-reliability-briefing .ring{width:106px;height:106px}
+    .sre-reliability-briefing .ring div{width:79px;height:79px}
+    .sre-reliability-briefing .tile{margin-top:12px}
+    .sre-reliability-briefing .box{margin-top:10px}
+    .sre-reliability-briefing .pair,.sre-reliability-briefing .leaders{grid-template-columns:1fr 1fr}
+    .sre-reliability-briefing td,.sre-reliability-briefing th{padding:4px 7px;font-size:12px}
+    .sre-reliability-briefing thead{display:table-header-group}
+    .sre-reliability-briefing tr{break-inside:avoid;page-break-inside:avoid}
+    .sre-reliability-briefing footer{margin-top:12px}
+    .sre-reliability-briefing .bar{display:inline-block}
+    .sre-reliability-briefing .plot svg{height:95px}
+    .sre-reliability-briefing .leaders{margin-top:8px}
+    .sre-reliability-briefing #capacity{zoom:.83}
+    .sre-reliability-briefing .appendix{display:none}
+    }
+    `;
+
+    // ---------------------------------------------------------------------------
+    // Reliability in review
+    // ---------------------------------------------------------------------------
+
+    /** True when the availability section is readable at all. */
+    function availabilitySection(report) {
+      return sectionsOf(report).find(section => section.id === 'availability') || null;
+    }
+
+    function numberOrNull(value) {
+      if (value === null || value === undefined) {
+        return null;
+      }
+      if (typeof value === 'number') {
+        return Number.isFinite(value) ? value : null;
+      }
+      if (typeof value === 'object' && Number.isFinite(value.value)) {
+        return value.value;
+      }
+      return null;
+    }
+
+    /**
+     * The audience an endpoint belongs to.
+     *
+     * The mapping is taken from the endpoint's own `group` field, which the report
+     * publishes from Gatus and the installation configuration owns. Nothing here
+     * maps a brand, host or customer name: a check is customer-facing because its
+     * group says so. A group that is neither is `other`, not a silent customer.
+     */
+    function audienceOfGroup(group) {
+      const text = typeof group === 'string' ? group.trim().toLowerCase() : '';
+      if (text.includes('customer')) {
+        return AUDIENCE_CUSTOMER;
+      }
+      if (text.includes('internal')) {
+        return AUDIENCE_INTERNAL;
+      }
+      return AUDIENCE_OTHER;
+    }
+
+    /**
+     * Count endpoints by the outcome the probe actually observed.
+     *
+     * `up` needs a published uptime of exactly 100, `down` exactly 0, and a partial
+     * figure is `degraded`. An endpoint with no uptime is `unknown` and is counted
+     * as unknown rather than folded into a healthy bucket.
+     */
+    function endpointOutcomes(cards) {
+      const outcomes = { up: 0, degraded: 0, down: 0, unknown: 0, total: 0 };
+      for (const card of cards) {
+        outcomes.total += 1;
+        const uptime = card.uptime;
+        if (uptime === null) {
+          outcomes.unknown += 1;
+        } else if (uptime >= 100) {
+          outcomes.up += 1;
+        } else if (uptime <= 0) {
+          outcomes.down += 1;
+        } else {
+          outcomes.degraded += 1;
+        }
+      }
+      return outcomes;
+    }
+
+    /**
+     * One endpoint's outcome word, from the uptime the probe published.
+     *
+     * `up` is exactly 100 and `down` is exactly 0. An endpoint with no published
+     * uptime is `unknown`; it is never rendered as up. Anything between is
+     * `interrupted`, which is a statement about observed samples rather than about a
+     * cause.
+     */
+    function outcomeOf(card) {
+      if (!card || card.uptime === null || card.uptime === undefined) {
+        return 'unknown';
+      }
+      if (card.uptime >= 100) {
+        return 'up';
+      }
+      if (card.uptime <= 0) {
+        return 'down';
+      }
+      return 'interrupted';
+    }
+
+    /**
+     * The customer result: what a customer would have seen, from probe evidence.
+     *
+     * The sentence is built from the endpoint outcomes and the report's own observed
+     * and expected interval counters. It is explicitly labelled as probe
+     * observations, because the report publishes no request count and an uptime
+     * multiplied back into a synthetic request number would be a second computation
+     * that can disagree with the API.
+     */
+    function customerResult(report) {
+      const cards = siteCards(report);
+      const outcomes = endpointOutcomes(cards);
+      const intervals = observedIntervals(cards);
+      const probe = probeHealth(report);
+      if (cards.length === 0) {
+        return {
+          state: probe.readable ? 'missing' : 'probe_failure',
+          headline: probe.readable ? 'No endpoint was observed' : 'Customer impact is unknown',
+          detail: probe.readable
+            ? 'The availability source answered but published no endpoint for this scope, so no customer result can be stated.'
+            : 'The availability source did not report for this window, so customer impact cannot be measured.',
+          observed: intervals.observed,
+          expected: intervals.expected,
+          counted: intervals.counted
+        };
+      }
+      const state =
+        outcomes.down > 0 ? 'down' : outcomes.degraded > 0 ? 'interrupted' : outcomes.unknown > 0 ? 'unknown' : 'healthy';
+      const intervalsText =
+        intervals.counted > 0
+          ? `${intervals.observed} of ${intervals.expected} probe intervals were observed across ${intervals.counted} ` +
+            `endpoint${intervals.counted === 1 ? '' : 's'}. These are probe observations, not customer requests.`
+          : 'The report published no observed/expected interval counters for this scope, so no observation count is claimed.';
+      const detail =
+        state === 'healthy'
+          ? 'Every observed endpoint returned a successful sample for the whole window.'
+          : state === 'down'
+            ? 'At least one observed endpoint returned no successful sample at all in this window.'
+            : state === 'interrupted'
+              ? 'At least one observed endpoint returned failing samples for part of the window, and every failure period ends where a later success was observed.'
+              : 'At least one endpoint was observed without a usable uptime, so its outcome is unknown rather than healthy.';
+      return {
+        state,
+        headline: `${outcomes.up} of ${outcomes.total} observed endpoint${outcomes.total === 1 ? '' : 's'} reported full uptime`,
+        detail: `${detail} ${intervalsText}`,
+        observed: intervals.observed,
+        expected: intervals.expected,
+        counted: intervals.counted
+      };
+    }
+
+    /**
+     * The donut geometry for a set of outcome counts.
+     *
+     * The gradient stops are cumulative percentages of the observed endpoints. A
+     * report with no endpoint yields one neutral stop instead of a full ring, so an
+     * empty window never draws as "100% healthy". The ring is decorative: the list
+     * beside it is the accessible equivalent.
+     */
+    function donutStops(outcomes) {
+      const total = outcomes.total;
+      if (total === 0) {
+        return { stops: [{ color: '#5d737b', from: 0, to: 100 }], percentUp: null };
+      }
+      const segments = [
+        { key: 'up', color: '#69cfac', count: outcomes.up },
+        { key: 'degraded', color: '#ffb27c', count: outcomes.degraded },
+        { key: 'down', color: '#ff987c', count: outcomes.down },
+        { key: 'unknown', color: '#5d737b', count: outcomes.unknown }
+      ];
+      const stops = [];
+      let cursor = 0;
+      for (const segment of segments) {
+        if (segment.count === 0) {
+          continue;
+        }
+        const to = cursor + (segment.count / total) * 100;
+        stops.push({
+          color: segment.color,
+          from: Math.round(cursor * 100) / 100,
+          to: Math.round(to * 100) / 100
+        });
+        cursor = to;
+      }
+      return {
+        stops,
+        percentUp: Math.round((outcomes.up / total) * 1000) / 10
+      };
+    }
+
+    /** The `conic-gradient(...)` source for a donut. */
+    function donutGradient(stops) {
+      const parts = stops.map(stop => `${stop.color} ${stop.from}% ${stop.to}%`);
+      if (parts.length === 0) {
+        return 'conic-gradient(#5d737b 0 100%)';
+      }
+      return `conic-gradient(${parts.join(',')})`;
+    }
+
+    /**
+     * Observed intervals versus expected intervals, summed over the endpoints.
+     *
+     * The TASK-253 document publishes these two counters per endpoint and nothing
+     * else that could yield a success count, so the page prints exactly what it was
+     * given and labels it "observed intervals". It never multiplies an uptime back
+     * into a synthetic success count, which would be a second computation that can
+     * disagree with the API.
+     */
+    function observedIntervals(cards) {
+      let observed = 0;
+      let expected = 0;
+      let counted = 0;
+      for (const card of cards) {
+        if (Number.isFinite(card.observed) && Number.isFinite(card.expected) && card.expected > 0) {
+          observed += card.observed;
+          expected += card.expected;
+          counted += 1;
+        }
+      }
+      if (counted === 0) {
+        return { observed: null, expected: null, counted: 0 };
+      }
+      return { observed, expected, counted };
+    }
+
+    /**
+     * Whether the monitoring plane, rather than the customer service, is the thing
+     * that failed.
+     *
+     * A source that could not be read is a monitoring gap. It is never presented as
+     * a user-facing outage, and the flag lets the page say so in words.
+     */
+    function probeHealth(report) {
+      const coverage = report && Array.isArray(report.coverage) ? report.coverage : [];
+      const section = availabilitySection(report);
+      const gatus = coverage.find(entry => entry && entry.source === 'gatus-metrics') || null;
+      const failures = (report && Array.isArray(report.sourceFailures) ? report.sourceFailures : []).filter(
+        failure => failure && (failure.source === 'gatus-metrics' || failure.source === 'gatus')
+      );
+      const sectionState = section ? section.state : 'unknown';
+      // The section's own state is the authority. A readable section whose coverage
+      // list is empty (a document that omits source coverage) is still readable: an
+      // absent coverage table is not a probe failure, and treating it as one would
+      // relabel a healthy window as "customer impact unknown".
+      const readable = ['available', 'partial'].includes(sectionState);
+      const degraded =
+        (gatus && !['available'].includes(gatus.state)) ||
+        failures.length > 0 ||
+        (section && sectionState === 'partial');
+      return {
+        source: 'gatus-metrics',
+        state: gatus ? gatus.state : sectionState,
+        retentionMeasured: gatus ? gatus.retentionMeasured === true : false,
+        retentionDisplay:
+          gatus && gatus.retentionMeasured ? formatDuration(gatus.retentionSeconds || 0) : 'retention unverified',
+        readable,
+        degraded: Boolean(degraded),
+        failures: failures.length,
+        sectionState
+      };
+    }
+
+    /**
+     * The customer-impact headline.
+     *
+     * Derived from the observed endpoint outcomes and the availability ratio the
+     * API published. Five states are distinguished - all healthy, intermittent,
+     * degraded, unavailable and missing - and each sentence is a statement about
+     * observations. No cause, no SLA target and no prediction is ever asserted.
+     */
+    function impactHeadline(report) {
+      const section = availabilitySection(report);
+      const cards = siteCards(report);
+      const outcomes = endpointOutcomes(cards);
+      const probe = probeHealth(report);
+      const ratioEntry = statIndex(report)['availability.ratio'];
+      const ratio = ratioEntry && ratioEntry.stat ? numberOrNull(ratioEntry.stat.value) : null;
+      const failing = outcomes.degraded + outcomes.down;
+
+      if (!section) {
+        return {
+          state: 'missing',
+          title: 'No availability evidence in this window',
+          detail:
+            'The report carries no availability section, so nothing is claimed about customer-facing service. ' +
+            'This is an absent measurement, not a healthy period.'
+        };
+      }
+      if (!probe.readable) {
+        return {
+          state: 'probe_failure',
+          title: 'Customer impact is unknown: the availability probe did not report',
+          detail:
+            'The availability source could not be read for this window. That is a monitoring gap. ' +
+            'Customer impact is unknown for this window.'
+        };
+      }
+      if (outcomes.total === 0) {
+        return {
+          state: 'missing',
+          title: 'No customer endpoint was observed in this window',
+          detail:
+            'The availability source answered but published no endpoint for this scope. ' +
+            'An empty endpoint set is missing evidence, not proof that every check passed.'
+        };
+      }
+      if (failing === 0 && outcomes.unknown === 0) {
+        return {
+          state: 'healthy',
+          title: `All ${outcomes.total} observed endpoint${outcomes.total === 1 ? '' : 's'} stayed up`,
+          detail:
+            'Every endpoint the probe observed reported a full uptime for this window. ' +
+            'This describes the observed checks, not a guarantee for any other path.'
+        };
+      }
+      if (outcomes.down > 0) {
+        return {
+          state: 'degraded',
+          title: `${outcomes.down} of ${outcomes.total} observed endpoints were down for the whole window`,
+          detail:
+            'The probe observed no successful sample for those endpoints. ' +
+            'Intervals that were never observed are excluded rather than counted as failure.'
+        };
+      }
+      if (failing === 0 && outcomes.unknown > 0) {
+        return {
+          state: 'unknown',
+          title: `${outcomes.unknown} of ${outcomes.total} observed endpoints published no uptime`,
+          detail:
+            'The probe recorded the endpoint but not a usable uptime for this window. ' +
+            'That is missing evidence, not a healthy endpoint and not a proven interruption.'
+        };
+      }
+      if (ratio !== null && ratio >= 99) {
+        return {
+          state: 'intermittent',
+          title: 'Brief interruptions, otherwise reachable',
+          detail:
+            `Observed check availability was ${formatValue(ratio, 'percent')} across ` +
+            `${outcomes.total} endpoint${outcomes.total === 1 ? '' : 's'}. ` +
+            'The service was reachable for the large majority of observed samples.'
+        };
+      }
+      return {
+        state: 'degraded',
+        title: `${failing} of ${outcomes.total} observed endpoints were interrupted`,
+        detail:
+          'At least one endpoint returned failing samples for part of the window. ' +
+          'The probe observed recovery only where a later successful sample was recorded.'
+      };
+    }
+
+    /** The internal exceptions block: what the platform could not read or retain. */
+    function internalExceptions(report) {
+      const items = [];
+      const probe = probeHealth(report);
+      if (probe.degraded) {
+        items.push({
+          id: 'probe',
+          evidence: probe.source,
+          text:
+            `Availability source state is ${probe.state}. ` +
+            `Measured retention: ${probe.retentionDisplay}.`
+        });
+      }
+      for (const section of sectionsOf(report)) {
+        if (['available', 'partial'].includes(section.state)) {
+          continue;
+        }
+        if (section.id === 'cost') {
+          continue;
+        }
+        items.push({
+          id: `section:${section.id}`,
+          evidence: section.id,
+          text: `${section.title || section.id}: ${section.state}` +
+            (typeof section.detail === 'string' && section.detail !== '' ? ` - ${section.detail}` : '.')
+        });
+      }
+      const coverage = report && Array.isArray(report.coverage) ? report.coverage : [];
+      for (const entry of coverage) {
+        if (!entry || entry.state === 'available') {
+          continue;
+        }
+        items.push({
+          id: `coverage:${entry.source}`,
+          evidence: entry.source,
+          text:
+            `${entry.source}: ${entry.state}` +
+            (Number.isFinite(entry.failedQueries) && entry.failedQueries > 0
+              ? `, ${entry.failedQueries} failed ${entry.failedQueries === 1 ? 'query' : 'queries'}`
+              : '') +
+            (entry.retentionMeasured ? `, retention ${formatDuration(entry.retentionSeconds || 0)}` : ', retention unverified')
+        });
+      }
+      for (const warning of (report && Array.isArray(report.warnings) ? report.warnings : [])) {
+        if (!warning || typeof warning.message !== 'string') {
+          continue;
+        }
+        items.push({ id: `warning:${warning.code || 'warning'}`, evidence: warning.code || 'warning', text: warning.message });
+      }
+      return items;
+    }
+
+    /**
+     * Evidence-linked next checks.
+     *
+     * Each item names the evidence id it came from and the sheet that holds it, so
+     * a printed copy still points at a place a reader can find. A check is only
+     * proposed for something the document actually reported.
+     */
+    function nextChecks(report) {
+      const checks = [];
+      const probe = probeHealth(report);
+      if (probe.degraded) {
+        pushProbeCheck(checks, probe);
+      }
+      for (const card of siteCards(report)) {
+        if (card.state === 'available' && card.uptime !== null && card.uptime >= 100) {
+          continue;
+        }
+        checks.push({
+          id: `endpoint:${card.slug}`,
+          evidence: card.id,
+          href: `#endpoint-${card.slug}`,
+          text:
+            `${card.label}` +
+            (card.uptimeDisplay !== BRIEF_EM_DASH ? ` - observed uptime ${card.uptimeDisplay}` : ' - uptime not published') +
+            (Number.isFinite(card.downtimeIntervals) && card.downtimeIntervals > 0
+              ? `, ${card.downtimeIntervals} failure period${card.downtimeIntervals === 1 ? '' : 's'}`
+              : '') +
+            (card.coverage === null ? ', coverage not published' : `, coverage ${card.coverageDisplay}`)
+        });
+      }
+      for (const section of sectionsOf(report)) {
+        if (['unavailable'].includes(section.state)) {
+          checks.push({
+            id: `section:${section.id}`,
+            evidence: section.id,
+            href: '#capacity',
+            text: `${section.title || section.id} could not be read; the capacity profile for it is incomplete.`
+          });
+        }
+      }
+      return checks.slice(0, 8);
+    }
+
+    function pushProbeCheck(checks, probe) {
+      checks.push({
+        id: 'probe',
+        evidence: probe.source,
+        href: '#scorecard',
+        text:
+          `Restore or confirm the availability source (${probe.source}); ` +
+          'until it answers again, customer impact cannot be measured for this window.'
+      });
+    }
+
+    /**
+     * The complete reliability model for the executive brief.
+     */
+    function reliabilityBriefing(report) {
+      const cards = siteCards(report);
+      const outcomes = endpointOutcomes(cards);
+      const probe = probeHealth(report);
+      return {
+        headline: impactHeadline(report),
+        outcomes,
+        donut: donutStops(outcomes),
+        intervals: observedIntervals(cards),
+        probe,
+        exceptions: internalExceptions(report),
+        nextChecks: nextChecks(report),
+        endpoints: cards.length
+      };
+    }
+
+    // ---------------------------------------------------------------------------
+    // Endpoint scorecard
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Filter the scorecard by audience.
+     *
+     * `all` keeps every card, because a hidden check is not a healthy one. The
+     * customer and internal views select on the endpoint's own group, and an
+     * ungrouped or unrecognised group is `other`, which appears only under `all`.
+     */
+    function scorecardRows(report, audience) {
+      const cards = siteCards(report);
+      const rows = cards.map(card => {
+        const audienceOf = audienceOfGroup(card.group);
+        return Object.assign({}, card, {
+          audience: audienceOf,
+          detailRows: cardTable(card, 12)
+        });
+      });
+      if (audience === AUDIENCE_CUSTOMER) {
+        return rows.filter(row => row.audience === AUDIENCE_CUSTOMER);
+      }
+      if (audience === AUDIENCE_INTERNAL) {
+        return rows.filter(row => row.audience === AUDIENCE_INTERNAL);
+      }
+      return rows;
+    }
+
+    /**
+     * The common response-time scale for the p95 bars.
+     *
+     * The scale is computed from every card in the report, never from the filtered
+     * subset, so switching the audience filter cannot rescale the bars and make two
+     * screenshots look like different performance. The maximum is widened to a
+     * readable round number and always labelled.
+     */
+    function p95Scale(cards) {
+      let maximum = 0;
+      let observed = 0;
+      for (const card of cards) {
+        if (Number.isFinite(card.p95)) {
+          maximum = Math.max(maximum, card.p95);
+          observed += 1;
+        }
+      }
+      if (observed === 0) {
+        return { maximum: null, display: 'no response time observed', observed: 0 };
+      }
+      const padded = maximum <= 0 ? 1 : maximum * 1.15;
+      const magnitude = Math.pow(10, Math.floor(Math.log10(padded)));
+      const rounded = Math.ceil(padded / magnitude) * magnitude;
+      return { maximum: rounded, display: formatValue(rounded, 'seconds'), observed };
+    }
+
+    /**
+     * The p95 bar geometry for one row.
+     *
+     * A missing p95 has no bar at all. That is deliberately different from a bar of
+     * width zero, which would assert that the measurement was zero.
+     */
+    function p95Bar(row, scale) {
+      if (!Number.isFinite(row.p95) || !scale || !Number.isFinite(scale.maximum) || scale.maximum <= 0) {
+        return { width: null, display: row.p95Display, tone: '#b6c5c6' };
+      }
+      const percent = Math.max(0, Math.min(100, (row.p95 / scale.maximum) * 100));
+      const tone = row.p95 > 1 ? '#ad4131' : row.p95 > 0.5 ? '#b44d38' : '#08786d';
+      return { width: Math.round(percent * 10) / 10, display: row.p95Display, tone };
+    }
+
+    /** A count summary for the scorecard heading, per audience bucket. */
+    function audienceCounts(cards) {
+      const counts = { all: cards.length, customer: 0, internal: 0, other: 0 };
+      for (const card of cards) {
+        counts[audienceOfGroup(card.group)] += 1;
+      }
+      return counts;
+    }
+
+    /** A coverage sentence that only claims completeness when it is justified. */
+    function coverageStatement(row) {
+      if (row.coverage === null) {
+        return 'coverage not published';
+      }
+      if (row.observed === row.expected && row.expected > 0 && row.coverage >= 1) {
+        return `complete: ${row.observed}/${row.expected} intervals`;
+      }
+      return `partial: ${row.observed}/${row.expected} intervals observed`;
+    }
+
+    // ---------------------------------------------------------------------------
+    // Capacity profile
+    // ---------------------------------------------------------------------------
+
+    /**
+     * One line chart, ready to draw.
+     *
+     * The geometry is computed here so the component stays a pure mapping. Gaps are
+     * preserved as separate paths, the observed maximum is marked with its own
+     * instant, and the vertical axis is labelled with real units rather than being
+     * left to the reader to infer.
+     */
+    function briefLineChart(points, options) {
+      const settings = options || {};
+      const width = settings.width || 620;
+      const height = settings.height || 150;
+      const unit = settings.unit || '';
+      const values = points.filter(point => point.value !== null).map(point => point.value);
+      if (values.length === 0) {
+        return { empty: true, paths: [], ticks: [], yLabels: [], peak: null, min: null, max: null, width, height };
+      }
+      const minValue = Math.min.apply(null, values);
+      const maxValue = Math.max.apply(null, values);
+      const low = settings.floorZero ? 0 : minValue;
+      const span = maxValue - low === 0 ? 1 : maxValue - low;
+      const times = points.map(point => Date.parse(point.timestamp));
+      const minTime = Math.min.apply(null, times);
+      const maxTime = Math.max.apply(null, times);
+      const x = time => (maxTime === minTime ? width / 2 : ((time - minTime) / (maxTime - minTime)) * width);
+      const y = value => height - ((value - low) / span) * height;
+
+      const paths = [];
+      let current = [];
+      let peakIndex = null;
+      points.forEach((point, index) => {
+        if (point.value === null) {
+          if (current.length > 0) {
+            paths.push(current.join(' '));
+            current = [];
+          }
+          return;
+        }
+        if (peakIndex === null || point.value > points[peakIndex].value) {
+          peakIndex = index;
+        }
+        const px = Math.round(x(Date.parse(point.timestamp)) * 100) / 100;
+        const py = Math.round(y(point.value) * 100) / 100;
+        current.push(`${current.length === 0 ? 'M' : 'L'}${px},${py}`);
+      });
+      if (current.length > 0) {
+        paths.push(current.join(' '));
+      }
+      const peakPoint = peakIndex === null ? null : points[peakIndex];
+      return {
+        empty: false,
+        paths,
+        width,
+        height,
+        min: low,
+        max: maxValue,
+        yLabels: [
+          { value: maxValue, label: formatValue(maxValue, unit), y: 10 },
+          { value: low, label: formatValue(low, unit), y: height }
+        ],
+        ticks: chartTickPositions(points, settings.timeZone, 4).map(tick => ({
+          label: tick.label,
+          x: Math.round(x(Date.parse(tick.timestamp)) * 100) / 100
+        })),
+        peak: peakPoint
+          ? {
+              index: peakIndex,
+              timestamp: peakPoint.timestamp,
+              value: peakPoint.value,
+              display: formatValue(peakPoint.value, unit),
+              x: Math.round(x(Date.parse(peakPoint.timestamp)) * 100) / 100,
+              y: Math.round(y(peakPoint.value) * 100) / 100
+            }
+          : null
+      };
+    }
+
+    /**
+     * The largest single pod for one measure.
+     *
+     * The ranking is grouped by unit and sorted by peak, so the CPU leader and the
+     * memory leader are selected independently and may be different pods. Nothing
+     * here picks one pod to stand for both.
+     */
+    function capacityLeader(podRows, unit) {
+      const candidates = podRows.filter(row => row.unit === unit);
+      if (candidates.length === 0) {
+        return null;
+      }
+      const top = candidates[0];
+      return {
+        id: top.id,
+        pod: top.pod,
+        namespace: top.namespace,
+        workload: top.workload,
+        display: top.display,
+        peak: top.peak,
+        timestamp: top.timestamp,
+        unit
+      };
+    }
+
+    /**
+     * The capacity profile: two contrasting charts and two independent leaders.
+     *
+     * A namespace-scoped report carries no cluster series, so the profile states the
+     * scope and offers the labelled workload totals instead. It never relabels a
+     * workload total as a cluster figure.
+     */
+    function capacityProfile(report, timeZone) {
+      const mode = scopeMode(report);
+      const clusterCpu = mode === 'cluster' ? clusterChart(report, 'cores') : null;
+      const clusterMemory = mode === 'cluster' ? clusterChart(report, 'bytes') : null;
+      const podRows = podRanking(report);
+      return {
+        mode,
+        clusterCpu: clusterCpu
+          ? briefLineChart(clusterCpu.points, { unit: 'cores', timeZone, floorZero: true })
+          : null,
+        clusterMemory: clusterMemory
+          ? briefLineChart(clusterMemory.points, { unit: 'bytes', timeZone, floorZero: true })
+          : null,
+        clusterCpuMeta: clusterCpu,
+        clusterMemoryMeta: clusterMemory,
+        cpuLeader: capacityLeader(podRows, 'cores'),
+        memoryLeader: capacityLeader(podRows, 'bytes'),
+        podRows
+      };
+    }
+
+    /** The report scope, in words, for the capacity heading. */
+    function scopeSentence(report) {
+      const scope = report && report.scope ? report.scope : {};
+      const namespaces = Array.isArray(scope.namespaces) ? scope.namespaces.filter(name => typeof name === 'string') : [];
+      const cluster = typeof scope.cluster === 'string' ? scope.cluster : '';
+      if (scopeMode(report) === 'cluster') {
+        return `Cluster-wide, from the node source of ${cluster || 'the report cluster'}.`;
+      }
+      if (namespaces.length > 0) {
+        return `Namespace scope: ${namespaces.join(', ')}. No cluster-wide figure is implied.`;
+      }
+      return 'Namespace scope. No cluster-wide figure is implied.';
+    }
+
+    // ---------------------------------------------------------------------------
+    // Print
+    // ---------------------------------------------------------------------------
+
+    /** The three sheets the printed briefing is divided into. */
+    const PRINT_SHEETS = [
+      { id: 'brief', title: 'Executive brief' },
+      { id: 'scorecard', title: 'Endpoint scorecard' },
+      { id: 'capacity', title: 'Capacity profile' }
+    ];
+
+    /** The footer provenance line, so a printed copy says where it came from. */
+    function provenanceSentence(report) {
+      const generated = report && report.generatedAt ? formatInstant(report.generatedAt, report.timeZone || 'UTC') : null;
+      const window = report && report.window ? report.window : null;
+      const parts = [];
+      if (window && window.from && window.to) {
+        parts.push(
+          `Window ${formatInstant(window.from, report.timeZone || 'UTC')} ${BRIEF_EM_DASH} ${formatInstant(window.to, report.timeZone || 'UTC')}`
+        );
+      }
+      if (generated) {
+        parts.push(`generated ${generated}`);
+      }
+      parts.push('Scoped and authorised server-side by the SRE Reports API');
+      return parts.join(' \u00b7 ');
+    }
+
       // ---- src/view.js ----
-    // The SRE Reports page.
+    // The SRE Reports page: the reliability briefing.
     //
-    // The page is the report: a title and window, the primary observations, the
-    // per-website availability and response-time cards, a KPI summary with units and
-    // previous-period deltas, then the sections in the contract's order. Each section
-    // states its own coverage, so an operator can tell "healthy" from "we could not
-    // read this" without leaving the page.
+    // TASK-255 replaces the previous wall of cards with three editorial sheets that
+    // read the same authorized `SREPeriodReport` document:
     //
-    // The page renders no findings block. The report may still carry `findings`, and
-    // the document remains authoritative, but observed facts and recommendations are
-    // not displayed here: the task that owns this page removed that block.
+    //   1. the executive brief - a computed customer-impact headline, a labelled
+    //      outcome donut with an accessible equivalent, the customer result, the
+    //      internal exceptions and evidence-linked next checks;
+    //   2. the endpoint scorecard - one severity-ordered row per endpoint, audience
+    //      filters derived from the endpoint's own group, observed uptime, p95 on one
+    //      labelled scale, failure periods, coverage and expandable timing values;
+    //   3. the capacity profile - two contrasting cluster series with marked peaks and
+    //      broken gaps, plus the largest single-pod CPU and memory peaks separately.
     //
-    // Every section degrades on its own: a failed source marks its section and leaves
-    // the rest of the report readable. The page holds no credential, renders no
-    // query editor and never re-derives a number the API already computed.
+    // Every derived number comes from `src/briefing.js`, which is a pure function of
+    // the document; this module only draws it. The page renders no findings block and
+    // never re-derives a statistic the API already computed.
+    //
+    // The stylesheet is scoped under BRIEFING_SCOPE so the Headlamp shell, other
+    // plugins and other print routes are unaffected. It loads no remote font, image
+    // or script: the design uses the system Segoe UI / Georgia / Consolas stacks.
+    //
+    // Every chapter degrades on its own. A source that could not be read is reported
+    // as a monitoring gap, never as a customer outage, and a namespace-scoped report
+    // never produces a cluster capacity figure.
 
 
     const DEFAULT_TIME_ZONE = (() => {
@@ -7300,874 +8226,811 @@ data:
       }
     })();
 
-    const SECTION_TITLES = {
-      availability: 'Availability and latency',
-      workloads: 'Infrastructure and workloads',
-      changes: 'Alerts and changes',
-      cost: 'Cost estimates',
-      certificates: 'Certificate expiry'
-    };
+    // The scoped stylesheet is delivered as one text node inside the report root. It
+    // carries no Go template delimiter, remote asset or url(), so the Headlamp
+    // chart's rendering and the console's asset policy are both unaffected.
+    function StyleSheet() {
+      return h('style', { dangerouslySetInnerHTML: { __html: BRIEFING_CSS } });
+    }
 
-    function toneColor(tone) {
-      switch (tone) {
-        case 'success':
-          return 'success';
-        case 'warning':
-          return 'warning';
-        case 'error':
-          return 'error';
-        default:
-          return 'default';
+    function printBriefing() {
+      if (typeof window === 'undefined' || typeof window.print !== 'function') {
+        return;
+      }
+      // The print stylesheet hides the console shell through this class. It is set
+      // for the duration of the print only, so the class cannot leak onto another
+      // route when this page stays mounted in the background.
+      const body = typeof document === 'undefined' ? null : document.body;
+      if (body && body.classList) {
+        body.classList.add('sre-briefing-active');
+      }
+      const release = () => {
+        if (body && body.classList) {
+          body.classList.remove('sre-briefing-active');
+        }
+      };
+      try {
+        window.print();
+      } finally {
+        if (typeof window.setTimeout === 'function') {
+          window.setTimeout(release, 0);
+        } else {
+          release();
+        }
       }
     }
 
-    function StateChip(props) {
-      const described = describeState(props.state);
-      return h(Chip, {
-        size: 'small',
-        label: described.label,
-        color: toneColor(described.tone),
-        variant: props.variant || 'outlined'
-      });
+    // "tenant acme Â· cluster dev-1 Â· namespaces shop" - the scope the API resolved,
+    // repeated rather than re-derived.
+    function scopeSummary(report) {
+      const scope = report && report.scope ? report.scope : {};
+      const parts = [];
+      if (typeof scope.tenant === 'string' && scope.tenant !== '') {
+        parts.push(`tenant ${scope.tenant}`);
+      }
+      if (typeof scope.cluster === 'string' && scope.cluster !== '') {
+        parts.push(`cluster ${scope.cluster}`);
+      }
+      const namespaces = Array.isArray(scope.namespaces) ? scope.namespaces.filter(name => typeof name === 'string') : [];
+      parts.push(namespaces.length > 0 ? `namespaces ${namespaces.join(', ')}` : 'cluster-wide scope');
+      if (typeof scope.workload === 'string' && scope.workload !== '') {
+        parts.push(`workload ${scope.workload}`);
+      }
+      if (typeof scope.service === 'string' && scope.service !== '') {
+        parts.push(`service ${scope.service}`);
+      }
+      return parts.join(' \u00b7 ');
     }
 
-    // One aligned cluster series, drawn from the report's own points. A gap breaks
-    // the line instead of being interpolated, and the observed maximum is marked with
-    // a circle and its value so the chart and the tile above it cannot disagree.
-    function PrimaryChart(props) {
-      const chart = props.chart;
-      const points = chart.points;
-      const geometry = { width: 720, height: 150 };
-      const built = buildSeriesPaths(points, geometry);
-      const ticks = chartTickPositions(points, props.timeZone, 4);
-      if (built.paths.length === 0) {
-        return h(
-          Paper,
-          { variant: 'outlined', sx: { p: 2 } },
-          h(Typography, { variant: 'subtitle2' }, chart.label),
-          h(Typography, { variant: 'body2', color: 'text.secondary' }, 'No observed samples in this window.')
-        );
-      }
-      const peakTimestamp = points[chart.peakIndex].timestamp;
-      const peakX = built.x(Date.parse(peakTimestamp));
-      const peakY = built.y(chart.peakValue);
-      const marker = [
-        h('circle', {
-          key: 'peak-marker',
-          cx: peakX,
-          cy: peakY,
-          r: 4,
-          fill: 'currentColor'
-        }),
-        h(
-          'text',
-          {
-            key: 'peak-label',
-            x: Math.min(peakX + 8, geometry.width - 80),
-            y: Math.max(peakY - 8, 12),
-            fontSize: 11,
-            fill: 'currentColor'
-          },
-          `peak ${chart.peakDisplay}`
-        )
-      ];
-      const tickLabels = ticks.map((tick, index) =>
-        h(
-          'text',
-          {
-            key: `tick-${index}`,
-            x: built.x(Date.parse(tick.timestamp)),
-            y: geometry.height + 14,
-            fontSize: 11,
-            fill: 'currentColor',
-            opacity: 0.7,
-            textAnchor: index === 0 ? 'start' : index === ticks.length - 1 ? 'end' : 'middle'
-          },
-          tick.label
-        )
-      );
+    function Masthead(props) {
       return h(
-        Paper,
-        { variant: 'outlined', sx: { p: 2 } },
+        'div',
+        { className: 'mast' },
+        h('span', { className: 'brand' }, h('i', { 'aria-hidden': 'true' }), 'SRE Platform'),
+        h('span', null, props.right)
+      );
+    }
+
+    function SheetFooter(props) {
+      return h(
+        'footer',
+        null,
+        h('small', null, provenanceSentence(props.report)),
+        h('small', null, props.right)
+      );
+    }
+
+    function outcomeClass(outcome) {
+      if (outcome === 'up') {
+        return 'ok';
+      }
+      if (outcome === 'interrupted' || outcome === 'down') {
+        return 'bad';
+      }
+      return 'muted';
+    }
+
+    // The report controls: the reporting period, the refresh, the print action, the
+    // in-page navigation and the display zone. In print the whole element is hidden,
+    // so a printed copy carries no interactive control.
+    function Toolbar(props) {
+      return h(
+        'nav',
+        { 'aria-label': 'Report controls' },
+        h('strong', null, 'SRE Reports'),
         h(
-          Box,
-          { sx: { display: 'flex', justifyContent: 'space-between', gap: 1, flexWrap: 'wrap' } },
-          h(Typography, { variant: 'subtitle2' }, chart.label),
-          h(Typography, { variant: 'caption', color: 'text.secondary' }, `peak ${chart.peakDisplay}`)
+          'span',
+          { className: 'jump' },
+          PRINT_SHEETS.map(sheet => h('a', { key: sheet.id, href: `#${sheet.id}` }, sheet.title))
         ),
         h(
-          Box,
-          { sx: { width: '100%', overflowX: 'auto' } },
+          'span',
+          { className: 'filters interactive' },
+          h('label', { htmlFor: 'sre-reports-window' }, 'Period '),
           h(
-            'svg',
+            'select',
             {
-              viewBox: `0 0 ${geometry.width} ${geometry.height + 18}`,
-              width: '100%',
-              height: 180,
-              role: 'img',
-              'aria-label':
-                `${chart.label}: ${chart.observationCount} observed of ${chart.expectedCount} intervals, ` +
-                `peak ${chart.peakDisplay} at ${formatInstant(peakTimestamp, props.timeZone)}`
+              id: 'sre-reports-window',
+              value: props.filters.window,
+              onChange: event => props.onChange({ window: event.target.value })
             },
-            built.paths.map((path, index) =>
-              h('path', {
-                key: `primary-path-${index}`,
-                d: path,
-                fill: 'none',
-                stroke: 'currentColor',
-                strokeWidth: 1.5,
-                strokeLinejoin: 'round',
-                strokeLinecap: 'round'
-              })
-            ),
-            marker,
-            tickLabels
-          )
+            WINDOWS.map(window => h('option', { key: window.id, value: window.id }, window.label))
+          ),
+          h('button', { type: 'button', onClick: props.onRefresh }, 'Refresh'),
+          h('button', { type: 'button', onClick: printBriefing }, 'Print')
         ),
-        h(
-          Typography,
-          { variant: 'caption', color: 'text.secondary', component: 'div', sx: { mt: 1 } },
-          `${chart.observationCount} observed / ${chart.expectedCount} intervals` +
-            (chart.coverage === null ? '' : ` (${chart.coverageDisplay} of instants summed every observed node)`) +
-            (chart.stepSeconds ? ` · ${formatResolution(chart.stepSeconds)}` : '') +
-            (chart.coverage !== null && chart.coverage < 1
-              ? ' · a missing node or scrape gap lowers this coverage; it is never counted as zero usage'
-              : '')
-        ),
-        h(
-          'details',
-          { style: { marginTop: 8 } },
-          h('summary', { style: { cursor: 'pointer' } }, 'Table view'),
-          h(
-            Table,
-            { size: 'small' },
-            h(TableHead, null, h(TableRow, null, h(TableCell, null, 'Time'), h(TableCell, { align: 'right' }, 'Value'))),
-            h(
-              TableBody,
-              null,
-              seriesTable(chart.points, chart.unit, 12).map((entry, index) =>
-                h(
-                  TableRow,
-                  { key: `primary-sample-${index}` },
-                  h(TableCell, null, formatInstant(entry.timestamp, props.timeZone)),
-                  h(TableCell, { align: 'right' }, entry.value)
-                )
-              )
-            )
-          )
-        )
+        h('span', { className: 'small nowrap' }, `Times in ${props.timeZone}`)
       );
     }
 
-    function PrimaryTile(props) {
-      const observation = props.observation;
-      const timeZone = props.timeZone;
-      const meta = [];
-      if (observation.timestamp) {
-        meta.push(formatInstant(observation.timestamp, timeZone));
-      } else if (observation.note) {
-        meta.push(observation.note);
-      }
-      if (observation.resolution) {
-        meta.push(observation.resolution);
-      }
-      return h(
-        Paper,
-        { variant: 'outlined', sx: { p: 1.5, minWidth: 210, flex: '1 1 210px' }, component: 'article' },
-        h(Typography, { variant: 'caption', color: 'text.secondary', component: 'div' }, observation.label),
-        h(Typography, { variant: 'h5', component: 'div' }, observation.display),
-        meta.length > 0
-          ? h(Typography, { variant: 'caption', color: 'text.secondary', component: 'div' }, meta.join(' · '))
-          : null,
-        observation.subject
-          ? h(
-              Typography,
-              { variant: 'caption', component: 'div', sx: { mt: 0.5 } },
-              [
-                observation.subject.namespace,
-                observation.subject.pod,
-                observation.subject.workload ? `workload ${observation.subject.workload}` : ''
-              ]
-                .filter(part => part !== '')
-                .join(' · ')
-            )
-          : null,
-        observation.links.length > 0
-          ? h(
-              Box,
-              { sx: { display: 'flex', gap: 1, flexWrap: 'wrap', mt: 0.5 } },
-              observation.links.map(link =>
-                h(Link, { key: link.id, href: link.href, variant: 'caption' }, link.label)
-              )
-            )
-          : null
-      );
-    }
+    // ---------------------------------------------------------------------------
+    // Sheet 1: the executive brief
+    // ---------------------------------------------------------------------------
 
-    // The four observations the report leads with, the two aligned cluster charts of
-    // the same data, and — for a namespace scope, which never receives a cluster
-    // figure — the clearly labelled ranked pod table instead.
-    function PrimaryObservations(props) {
+    const OUTCOME_SEGMENTS = [
+      { key: 'up', label: 'up: full observed uptime', color: '#69cfac' },
+      { key: 'degraded', label: 'interrupted: partial observed uptime', color: '#ffb27c' },
+      { key: 'down', label: 'down: no successful sample', color: '#ff987c' },
+      { key: 'unknown', label: 'uptime not published', color: '#5d737b' }
+    ];
+
+    function ExecutiveSheet(props) {
       const report = props.report;
-      const observations = primaryObservations(report);
-      const mode = scopeMode(report);
-      const charts =
-        mode === 'cluster'
-          ? [clusterChart(report, 'cores'), clusterChart(report, 'bytes')].filter(chart => chart !== null)
-          : [];
-      const pods = mode === 'cluster' ? [] : podRanking(report);
-      if (observations.length === 0 && charts.length === 0 && pods.length === 0) {
-        return null;
-      }
+      const model = reliabilityBriefing(report);
+      const result = customerResult(report);
+      const exceptions = model.exceptions;
+      const checks = model.nextChecks;
+      const percentUp = model.donut.percentUp;
+      const ringLabel =
+        model.outcomes.total === 0
+          ? 'No endpoint was observed in this window'
+          : `${model.outcomes.up} of ${model.outcomes.total} observed endpoints reported full uptime`;
+      const headlineClass =
+        ['probe_failure', 'degraded', 'down', 'unknown', 'missing'].indexOf(model.headline.state) === -1
+          ? null
+          : 'state-error';
       return h(
-        Box,
-        { component: 'section', sx: { mb: 3 }, 'aria-label': 'Primary observations' },
-        h(Typography, { variant: 'h6', component: 'h2' }, 'Primary observations'),
+        'section',
+        { className: 'sheet', id: 'brief', 'aria-labelledby': 'brief-title' },
+        h(Masthead, { right: props.window.zone }),
+        h('p', { className: 'kicker' }, 'Reliability briefing'),
+        h('h1', { id: 'brief-title' }, 'Reliability in review'),
+        h('p', { className: 'intro' }, `${props.window.range} \u00b7 ${props.window.duration}`),
+        h('p', { className: 'intro' }, scopeSummary(report)),
+        h('small', null, `Generated ${describedFreshness(report)} \u00b7 catalog ${report.catalogVersion} \u00b7 all times in ${props.timeZone}`),
         h(
-          Typography,
-          { variant: 'caption', color: 'text.secondary', component: 'div', sx: { mb: 1 } },
-          mode === 'cluster'
-            ? 'Each peak is selected from one aligned instant: a pod value sums its own containers, a cluster value sums the nodes observed at that moment. The CPU and memory leaders need not be the same object or the same instant.'
-            : 'This report is namespace scoped, so no cluster figure is shown. Each peak is selected from one aligned instant over the authorized scope.'
-        ),
-        h(
-          Box,
-          { sx: { display: 'flex', gap: 2, flexWrap: 'wrap' } },
-          observations.map(observation => h(PrimaryTile, { key: observation.id, observation, timeZone: props.timeZone }))
-        ),
-        charts.length > 0
-          ? h(
-              Box,
-              { sx: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 2, mt: 2 } },
-              charts.map(chart => h(PrimaryChart, { key: chart.id, chart, timeZone: props.timeZone }))
+          'div',
+          { className: 'hero' },
+          h(
+            'div',
+            null,
+            h('h3', null, model.headline.title),
+            h('p', null, model.headline.detail),
+            headlineClass ? h('p', { className: headlineClass }, 'Read this as an observation, not as a cause.') : null
+          ),
+          h(
+            'div',
+            {
+              className: 'ring',
+              style: { background: donutGradient(model.donut.stops) },
+              role: 'img',
+              'aria-label': ringLabel
+            },
+            h(
+              'div',
+              null,
+              h('b', null, percentUp === null ? '\u2014' : `${percentUp}%`),
+              h('span', null, model.outcomes.total === 0 ? 'no endpoint observed' : 'observed endpoints up')
             )
-          : null,
-        pods.length > 0
-          ? h(
-              Box,
-              { sx: { mt: 2 } },
-              h(Typography, { variant: 'subtitle2', component: 'h3' }, 'Scope totals (namespace scope)'),
-              h(
-                Typography,
-                { variant: 'caption', color: 'text.secondary', component: 'div', sx: { mb: 0.5 } },
-                'Ranked within one unit: a CPU peak and a byte peak are not comparable, so they are never ordered against each other.'
-              ),
-              h(
-                TableContainer,
-                null,
-                h(
-                  Table,
-                  { size: 'small' },
-                  h(
-                    TableHead,
-                    null,
+          )
+        ),
+        h(
+          'ul',
+          { className: 'outcomes' },
+          OUTCOME_SEGMENTS.map(segment =>
+            h(
+              'li',
+              { key: segment.key },
+              h('span', { className: 'swatch', style: { background: segment.color }, 'aria-hidden': 'true' }),
+              `${model.outcomes[segment.key]} ${segment.label}`
+            )
+          )
+        ),
+        h(
+          'p',
+          { className: 'small muted' },
+          model.outcomes.total === 0
+            ? 'Denominator: no endpoint was observed in this window, so no outcome share is shown.'
+            : `Denominator: ${model.outcomes.total} observed endpoint${model.outcomes.total === 1 ? '' : 's'}, one outcome each` +
+              (model.outcomes.unknown > 0
+                ? `; ${model.outcomes.unknown} published no uptime and is counted as unknown rather than healthy.`
+                : '.')
+        ),
+        h(
+          'p',
+          { className: 'small muted' },
+          'Observation coverage: ' +
+            (model.intervals.counted > 0
+              ? `${model.intervals.observed} of ${model.intervals.expected} probe intervals were observed across ` +
+                `${model.intervals.counted} endpoint${model.intervals.counted === 1 ? '' : 's'}.`
+              : 'the report published no observed/expected interval counters for this scope.') +
+            ` Availability source state: ${model.probe.state}; measured retention: ${model.probe.retentionDisplay}.`
+        ),
+        h(
+          'div',
+          { className: 'pair' },
+          h(
+            'div',
+            { className: 'tile' },
+            h('p', { className: 'caps' }, 'Customer result'),
+            h('p', { className: 'v' }, result.headline),
+            h('p', null, result.detail)
+          ),
+          h(
+            'div',
+            { className: 'tile warn' },
+            h('p', { className: 'caps' }, 'Internal exceptions'),
+            exceptions.length === 0
+              ? h(
+                  'p',
+                  null,
+                  'Every configured source answered for this window. No monitoring gap is recorded, which is not a claim about any path the platform does not probe.'
+                )
+              : h(
+                  'ul',
+                  { className: 'checks' },
+                  exceptions.map((item, index) =>
                     h(
-                      TableRow,
-                      null,
-                      h(TableCell, null, 'Measure'),
-                      h(TableCell, null, 'Namespace / pod'),
-                      h(TableCell, null, 'Workload'),
-                      h(TableCell, { align: 'right' }, 'Peak'),
-                      h(TableCell, null, 'Peak time')
-                    )
-                  ),
-                  h(
-                    TableBody,
-                    null,
-                    pods.map(row =>
-                      h(
-                        TableRow,
-                        { key: row.id },
-                        h(TableCell, null, row.measure),
-                        h(TableCell, null, `${row.namespace} / ${row.pod}`),
-                        h(TableCell, null, row.workload || '—'),
-                        h(TableCell, { align: 'right' }, row.display),
-                        h(TableCell, null, row.timestamp ? formatInstant(row.timestamp, props.timeZone) : '—')
-                      )
+                      'li',
+                      { key: `${item.id}-${index}` },
+                      item.text,
+                      h('span', { className: 'evidence' }, item.evidence)
                     )
                   )
                 )
+          )
+        ),
+        h(
+          'div',
+          { className: 'box' },
+          h('h3', null, 'Evidence-linked next checks'),
+          checks.length === 0
+            ? h(
+                'p',
+                null,
+                'Nothing in this report needs a check: every readable endpoint and source answered inside the window. A source that could not be read is listed as an internal exception above.'
               )
-            )
-          : null
+            : h(
+                'ol',
+                { className: 'checks' },
+                checks.map((check, index) =>
+                  h(
+                    'li',
+                    { key: `${check.id}-${index}` },
+                    h('a', { href: check.href }, check.text),
+                    h('span', { className: 'evidence' }, check.evidence)
+                  )
+                )
+              )
+        ),
+        h(SheetFooter, { report, right: 'Executive brief' })
       );
     }
 
-    // One small time chart on a site card. The availability chart is pinned to the
-    // 0-100% band with the 99% target drawn as a reference, and the latency chart
-    // keeps its own natural range with the card's p95 drawn as a reference. A gap
-    // breaks the line rather than being drawn through, and the marked point (the last
-    // observed availability, the observed latency peak) is labelled with its value so
-    // the chart and the summary number above it cannot disagree.
-    function SiteMiniChart(props) {
+    // ---------------------------------------------------------------------------
+    // Sheet 2: the endpoint scorecard
+    // ---------------------------------------------------------------------------
+
+    function ScorecardSheet(props) {
+      const report = props.report;
+      const [audience, setAudience] = useState(AUDIENCE_ALL);
+      // The all-endpoint set is read once: the audience filter only selects from it,
+      // and the p95 scale is computed from it so switching the filter cannot rescale
+      // the bars and make two views of one report look like different performance.
+      const allRows = scorecardRows(report, AUDIENCE_ALL);
+      const counts = audienceCounts(allRows);
+      const rows = scorecardRows(report, audience);
+      const scale = p95Scale(allRows);
+      const scaleLabel =
+        scale.maximum === null
+          ? 'no response time was published for this window'
+          : `full bar = ${scale.display}`;
+      const filters = [
+        { id: AUDIENCE_ALL, label: `All (${counts.all})` },
+        { id: AUDIENCE_CUSTOMER, label: `Customer (${counts.customer})` },
+        { id: AUDIENCE_INTERNAL, label: `Internal (${counts.internal})` }
+      ];
+      return h(
+        'section',
+        { className: 'sheet', id: 'scorecard', 'aria-labelledby': 'scorecard-title' },
+        h(Masthead, { right: props.window.zone }),
+        h('p', { className: 'kicker' }, 'Endpoint performance'),
+        h('h2', { id: 'scorecard-title' }, 'Website availability and response time'),
+        h(
+          'p',
+          { className: 'intro' },
+          'One row per endpoint the report published, grouped by the endpoint\u2019s own group and ordered worst observed state first. ' +
+            `Response time is the report\u2019s p95; every bar shares one labelled scale (${scaleLabel}).`
+        ),
+        h(
+          'div',
+          { className: 'filters interactive', role: 'group', 'aria-label': 'Audience filter' },
+          filters.map(filter =>
+            h(
+              'button',
+              {
+                key: filter.id,
+                type: 'button',
+                'aria-pressed': audience === filter.id,
+                onClick: () => setAudience(filter.id)
+              },
+              filter.label
+            )
+          ),
+          h('span', { className: 'small' }, 'Groups come from the authorized endpoint metadata; no brand is compiled into this page.')
+        ),
+        h(
+          'div',
+          { className: 'scroll' },
+          h(
+            'table',
+            null,
+            h(
+              'caption',
+              { className: 'muted' },
+              `${rows.length} endpoint${rows.length === 1 ? '' : 's'} in this view. An em dash means the report published no value, which is not a zero.`
+            ),
+            h(
+              'thead',
+              null,
+              h(
+                'tr',
+                null,
+                h('th', { scope: 'col' }, 'Endpoint'),
+                h('th', { scope: 'col' }, 'Group'),
+                h('th', { scope: 'col' }, 'Observed outcome'),
+                h('th', { scope: 'col' }, 'Uptime'),
+                h('th', { scope: 'col' }, 'Response p95'),
+                h('th', { scope: 'col' }, 'Failure periods'),
+                h('th', { scope: 'col' }, 'Coverage')
+              )
+            ),
+            h(
+              'tbody',
+              null,
+              rows.length === 0
+                ? h(
+                    'tr',
+                    null,
+                    h(
+                      'td',
+                      { colSpan: 7 },
+                      audience === AUDIENCE_ALL
+                        ? 'No endpoint was published for this window.'
+                        : 'No endpoint declares a group in this audience bucket. Nothing is reclassified to fill the table.'
+                    )
+                  )
+                : rows.map(row => {
+                    const bar = p95Bar(row, scale);
+                    const outcome = outcomeOf(row);
+                    const meta = [row.namespace, row.service].filter(part => typeof part === 'string' && part !== '');
+                    return h(
+                      'tr',
+                      { key: row.id, id: `endpoint-${row.slug}` },
+                      h(
+                        'td',
+                        null,
+                        row.label,
+                        meta.length > 0 ? h('div', { className: 'small muted' }, meta.join(' \u00b7 ')) : null
+                      ),
+                      h('td', null, row.group === '' ? h('span', { className: 'muted' }, 'ungrouped') : row.group),
+                      h('td', { className: outcomeClass(outcome) }, outcome),
+                      h('td', null, h('b', null, row.uptimeDisplay)),
+                      h(
+                        'td',
+                        { className: 'nowrap' },
+                        bar.width === null
+                          ? h('span', { className: 'muted' }, '\u2014')
+                          : h(
+                              'span',
+                              { className: 'bar', 'aria-hidden': 'true' },
+                              h('span', { style: { width: `${bar.width}%`, background: bar.tone } })
+                            ),
+                        h('b', null, bar.display)
+                      ),
+                      h('td', null, String(row.downtimeIntervals)),
+                      h('td', null, coverageStatement(row))
+                    );
+                  })
+            )
+          )
+        ),
+        rows.length === 0
+          ? null
+          : h(
+              'div',
+              { className: 'endpoint-detail' },
+              h('h3', null, 'Endpoint timing values'),
+              h(
+                'p',
+                { className: 'sheets-note' },
+                'Each disclosure is the accessible equivalent of the endpoint\u2019s own availability and response-time series. A missing sample is an em dash, never a zero.'
+              ),
+              rows.map(row =>
+                h(
+                  'details',
+                  { key: row.id, id: `endpoint-detail-${row.slug}` },
+                  h('summary', null, `${row.label} \u2014 timing values`),
+                  row.detailRows.length === 0
+                    ? h(
+                        'p',
+                        { className: 'muted' },
+                        row.chartNote
+                          ? `${row.chartNote}. The summary row above still covers this endpoint.`
+                          : 'The report published no timestamped detail series for this endpoint.'
+                      )
+                    : h(
+                        'table',
+                        null,
+                        h(
+                          'thead',
+                          null,
+                          h(
+                            'tr',
+                            null,
+                            h('th', { scope: 'col' }, 'Time'),
+                            h('th', { scope: 'col' }, 'Availability'),
+                            h('th', { scope: 'col' }, 'Response time')
+                          )
+                        ),
+                        h(
+                          'tbody',
+                          null,
+                          row.detailRows.map((entry, index) =>
+                            h(
+                              'tr',
+                              { key: `detail-${index}` },
+                              h('td', null, formatInstant(entry.timestamp, props.timeZone)),
+                              h('td', null, entry.availability),
+                              h('td', null, entry.latency)
+                            )
+                          )
+                        )
+                      ),
+                  h(
+                    'p',
+                    { className: 'small muted' },
+                    `Latest sample ${row.latestSampleDisplay} \u00b7 ${row.observed} observed / ${row.expected} expected intervals \u00b7 ` +
+                      `${row.latencySamples} latency samples \u00b7 ${coverageStatement(row)}`
+                  )
+                )
+              )
+            ),
+        h(SheetFooter, { report, right: 'Endpoint scorecard' })
+      );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Sheet 3: the capacity profile
+    // ---------------------------------------------------------------------------
+
+    function CapacityPlot(props) {
       const chart = props.chart;
-      const geometry = { width: 360, height: 120, thresholds: chart.axisThresholds };
-      const built = buildSeriesPaths(chart.points, geometry);
-      const ticks = chartTickPositions(chart.points, props.timeZone, 3);
-      if (built.paths.length === 0) {
+      const heading = h('p', { className: 'caps' }, props.title);
+      if (!chart || chart.empty) {
         return h(
-          Typography,
-          { variant: 'caption', color: 'text.secondary', component: 'div', sx: { mt: 1 } },
-          `${chart.title}: no observed samples in this window.`
+          'div',
+          { className: props.className },
+          heading,
+          h('p', null, 'No observed sample for this measure in the window, so no line is drawn and no peak is claimed.'),
+          h('p', { className: 'method' }, `Unit: ${props.unit}.`)
         );
       }
-      const marker = chart.marker;
-      const markerX = marker ? built.x(Date.parse(marker.timestamp)) : 0;
-      const markerY = marker ? built.y(marker.value) : 0;
-      const referenceLines = chart.thresholds.map((threshold, index) =>
-        h('line', {
-          key: `site-threshold-${index}`,
-          x1: 0,
-          x2: geometry.width,
-          y1: built.y(threshold.value),
-          y2: built.y(threshold.value),
-          stroke: 'var(--mui-palette-warning-main, #f0a500)',
-          strokeDasharray: '4 4',
-          strokeWidth: 1
-        })
-      );
-      const tickLabels = ticks.map((tick, index) =>
-        h(
-          'text',
-          {
-            key: `site-tick-${index}`,
-            x: built.x(Date.parse(tick.timestamp)),
-            y: geometry.height + 14,
-            fontSize: 10,
-            fill: 'currentColor',
-            opacity: 0.7,
-            textAnchor: index === 0 ? 'start' : index === ticks.length - 1 ? 'end' : 'middle'
-          },
-          tick.label
-        )
-      );
+      const last = chart.ticks.length - 1;
       return h(
-        Box,
-        { sx: { minWidth: 0 } },
+        'div',
+        { className: props.className },
+        heading,
+        h('p', { className: 'big' }, chart.peak.display),
+        h(
+          'p',
+          null,
+          `peak observed ${formatInstant(chart.peak.timestamp, props.timeZone)} \u00b7 ${props.unit} \u00b7 times in ${props.timeZone}`
+        ),
         h(
           'svg',
           {
-            viewBox: `0 0 ${geometry.width} ${geometry.height + 18}`,
-            width: '100%',
-            height: 140,
+            viewBox: `0 0 ${chart.width} ${chart.height + 26}`,
             role: 'img',
-            'aria-label': chart.ariaLabel,
-            style: { overflow: 'visible' }
+            'aria-label':
+              `${props.title}: peak ${chart.peak.display} at ${formatInstant(chart.peak.timestamp, props.timeZone)}, ` +
+              `axis from ${chart.yLabels[1].label} to ${chart.yLabels[0].label}, gaps are missing observations`
           },
-          referenceLines,
-          built.paths.map((path, index) =>
+          chart.yLabels.map((label, index) =>
+            h(
+              'text',
+              { key: `y-${index}`, x: 0, y: index === 0 ? 10 : chart.height, textAnchor: 'start' },
+              label.label
+            )
+          ),
+          chart.paths.map((path, index) =>
             h('path', {
-              key: `site-path-${index}`,
+              key: `capacity-path-${index}`,
               d: path,
               fill: 'none',
-              stroke: 'currentColor',
-              strokeWidth: 1.5,
+              stroke: props.stroke,
+              strokeWidth: 2,
               strokeLinejoin: 'round',
               strokeLinecap: 'round'
             })
           ),
-          marker
-            ? h('circle', {
-                key: 'site-marker',
-                cx: markerX,
-                cy: markerY,
-                r: 3.5,
-                fill: 'currentColor'
-              })
-            : null,
-          marker
-            ? h(
-                'text',
-                {
-                  key: 'site-marker-label',
-                  x: Math.min(markerX + 6, geometry.width - 70),
-                  y: Math.max(markerY - 6, 10),
-                  fontSize: 10,
-                  fill: 'currentColor'
-                },
-                `${marker.kind === 'last' ? 'last' : 'peak'} ${marker.display}`
-              )
-            : null,
-          tickLabels
-        ),
-        h(
-          Typography,
-          { variant: 'caption', color: 'text.secondary', component: 'div' },
-          `${chart.title} · times in ${props.timeZone}`
-        )
-      );
-    }
-
-    // One website. The summary numbers are the report's own endpoint statistics and
-    // are always shown, even when the detail series were truncated by the series
-    // budget; in that case the card says so instead of drawing an empty chart.
-    function SiteCard(props) {
-      const card = props.card;
-      const timeZone = props.timeZone;
-      const availabilityChart = {
-        key: 'availability',
-        title: 'Availability (0-100%)',
-        points: card.availabilityPoints,
-        unit: 'ratio',
-        thresholds: card.thresholds.availability,
-        axisThresholds: [
-          { value: 0 },
-          { value: 1 }
-        ].concat(card.thresholds.availability),
-        marker: card.markers.availability,
-        ariaLabel:
-          `${card.label} availability over the report window in ${timeZone}: ` +
-          `observed uptime ${card.uptimeDisplay}, ${card.observed} of ${card.expected} samples observed` +
-          (card.markers.availability ? `, last observed ${card.markers.availability.display}` : '') +
-          `, 99% target marked`
-      };
-      const latencyChart = {
-        key: 'latency',
-        title: 'Response time (s)',
-        points: card.latencyPoints,
-        unit: 'seconds',
-        thresholds: card.thresholds.latency,
-        axisThresholds: card.thresholds.latency,
-        marker: card.markers.latency,
-        ariaLabel:
-          `${card.label} response time in seconds over the report window in ${timeZone}: ` +
-          `p95 ${card.p95Display}, ${card.latencySamples} latency samples` +
-          (card.markers.latency ? `, peak ${card.markers.latency.display}` : '')
-      };
-      const meta = [card.group, card.namespace, card.service].filter(part => typeof part === 'string' && part !== '');
-      const table = cardTable(card, 12);
-      return h(
-        Paper,
-        {
-          variant: 'outlined',
-          component: 'article',
-          sx: { p: 2, minWidth: 0 },
-          'aria-label': `${card.label} availability and response time`
-        },
-        h(
-          Box,
-          { sx: { display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap' } },
-          h(Typography, { variant: 'subtitle1', component: 'h3', sx: { flexGrow: 1, minWidth: 0 } }, card.label),
-          h(StateChip, { state: card.state })
-        ),
-        meta.length > 0
-          ? h(Typography, { variant: 'caption', color: 'text.secondary', component: 'div' }, meta.join(' · '))
-          : null,
-        h(
-          Box,
-          {
-            sx: {
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))',
-              gap: 1,
-              mt: 1
-            }
-          },
-          [
-            { id: 'sla', label: 'SLA (observed uptime)', value: card.uptimeDisplay },
-            { id: 'p95', label: 'Response time p95', value: card.p95Display },
-            { id: 'downtime', label: 'Downtime periods', value: String(card.downtimeIntervals) },
-            { id: 'coverage', label: 'Observation coverage', value: card.coverageDetail }
-          ].map(metric =>
+          h('circle', { cx: chart.peak.x, cy: chart.peak.y, r: 4, fill: props.stroke }),
+          chart.ticks.map((tick, index) =>
             h(
-              Box,
-              { key: metric.id },
-              h(Typography, { variant: 'caption', color: 'text.secondary', component: 'div' }, metric.label),
-              h(Typography, { variant: 'body2', component: 'div' }, metric.value)
+              'text',
+              {
+                key: `tick-${index}`,
+                x: tick.x,
+                y: chart.height + 16,
+                textAnchor: index === 0 ? 'start' : index === last ? 'end' : 'middle'
+              },
+              tick.label
             )
           )
         ),
         h(
-          Typography,
-          { variant: 'caption', color: 'text.secondary', component: 'div', sx: { mt: 0.5 } },
-          `Latest sample ${card.latestSampleDisplay} · ${card.observed} observed / ${card.expected} expected samples`
-        ),
-        card.hasCharts
+          'p',
+          { className: 'method' },
+          'A break in the line is an interval with no observation. It is never drawn as zero usage.'
+        )
+      );
+    }
+
+    function LeaderTile(props) {
+      const leader = props.leader;
+      if (!leader) {
+        return h(
+          'div',
+          { className: 'tile' },
+          h('p', { className: 'caps' }, props.title),
+          h('p', { className: 'muted' }, 'No single-pod peak was published for this measure in the authorized scope.')
+        );
+      }
+      return h(
+        'div',
+        { className: 'tile' },
+        h('p', { className: 'caps' }, props.title),
+        h('p', { className: 'v' }, leader.display),
+        h('p', null, h('strong', null, `${leader.namespace} / ${leader.pod}`)),
+        leader.workload !== '' ? h('p', { className: 'muted' }, `workload ${leader.workload}`) : null,
+        h(
+          'p',
+          { className: 'muted' },
+          leader.timestamp
+            ? `peak observed ${formatInstant(leader.timestamp, props.timeZone)} (${props.timeZone})`
+            : 'the report published no peak instant for this measure'
+        )
+      );
+    }
+
+    function CapacitySheet(props) {
+      const report = props.report;
+      const profile = capacityProfile(report, props.timeZone);
+      const cpuMeta = profile.clusterCpuMeta;
+      const memoryMeta = profile.clusterMemoryMeta;
+      const hasCharts = profile.clusterCpu !== null || profile.clusterMemory !== null;
+      return h(
+        'section',
+        { className: 'sheet', id: 'capacity', 'aria-labelledby': 'capacity-title' },
+        h(Masthead, { right: props.window.zone }),
+        h('p', { className: 'kicker' }, 'Capacity profile'),
+        h('h2', { id: 'capacity-title' }, 'Where the resources went'),
+        h('p', { className: 'intro' }, scopeSentence(report)),
+        hasCharts
           ? h(
-              Box,
-              {
-                sx: {
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
-                  gap: 2,
-                  mt: 1
-                }
-              },
-              h(SiteMiniChart, { chart: availabilityChart, timeZone }),
-              h(SiteMiniChart, { chart: latencyChart, timeZone })
+              'div',
+              { className: 'pair' },
+              h(CapacityPlot, {
+                chart: profile.clusterCpu,
+                title: 'Cluster CPU usage',
+                className: 'plot',
+                unit: 'cores',
+                stroke: '#08786d',
+                timeZone: props.timeZone
+              }),
+              h(CapacityPlot, {
+                chart: profile.clusterMemory,
+                title: 'Cluster memory used',
+                className: 'plot memory',
+                unit: 'bytes',
+                stroke: '#5545a1',
+                timeZone: props.timeZone
+              })
             )
           : h(
-              Alert,
-              { severity: 'info', sx: { mt: 1 } },
-              `${card.chartNote}. The summary numbers above still cover this endpoint; no chart is drawn from missing series.`
-            ),
-        table.length > 0
-          ? h(
-              'details',
-              { style: { marginTop: 8 } },
-              h('summary', { style: { cursor: 'pointer' } }, 'Table view'),
+              'div',
+              { className: 'box' },
+              h('h3', null, 'No cluster-wide series in this report'),
               h(
-                Table,
-                { size: 'small' },
+                'p',
+                null,
+                'This report is namespace scoped, or its node source returned nothing, so no cluster capacity line is drawn. ' +
+                  'A workload total is never relabelled as a cluster figure.'
+              )
+            ),
+        hasCharts
+          ? h(
+              'div',
+              { className: 'legend' },
+              h(
+                'span',
+                null,
+                cpuMeta
+                  ? `CPU: ${cpuMeta.observationCount} observed / ${cpuMeta.expectedCount} intervals, coverage ${cpuMeta.coverageDisplay}`
+                  : 'CPU: no aligned cluster series published'
+              ),
+              h(
+                'span',
+                null,
+                memoryMeta
+                  ? `Memory: ${memoryMeta.observationCount} observed / ${memoryMeta.expectedCount} intervals, coverage ${memoryMeta.coverageDisplay}`
+                  : 'Memory: no aligned cluster series published'
+              )
+            )
+          : null,
+        h(
+          'div',
+          { className: 'leaders' },
+          h(LeaderTile, { title: 'Largest single-pod CPU peak', leader: profile.cpuLeader, timeZone: props.timeZone }),
+          h(LeaderTile, { title: 'Largest single-pod memory peak', leader: profile.memoryLeader, timeZone: props.timeZone })
+        ),
+        h(
+          'p',
+          { className: 'method' },
+          'The CPU leader and the memory leader are selected independently and may be different pods at different instants. ' +
+            'Each peak is one aligned pod sum, never a sum of independent per-container maxima.'
+        ),
+        profile.podRows.length === 0
+          ? null
+          : h(
+              'details',
+              null,
+              h('summary', null, 'Ranked pod peaks (all measures)'),
+              h(
+                'table',
+                null,
                 h(
-                  TableHead,
+                  'thead',
                   null,
                   h(
-                    TableRow,
+                    'tr',
                     null,
-                    h(TableCell, null, 'Time'),
-                    h(TableCell, { align: 'right' }, 'Availability'),
-                    h(TableCell, { align: 'right' }, 'Response time')
+                    h('th', { scope: 'col' }, 'Measure'),
+                    h('th', { scope: 'col' }, 'Namespace / pod'),
+                    h('th', { scope: 'col' }, 'Workload'),
+                    h('th', { scope: 'col' }, 'Peak'),
+                    h('th', { scope: 'col' }, 'Peak time')
                   )
                 ),
                 h(
-                  TableBody,
+                  'tbody',
                   null,
-                  table.map((entry, index) =>
+                  profile.podRows.map(row =>
                     h(
-                      TableRow,
-                      { key: `site-sample-${index}` },
-                      h(TableCell, null, formatInstant(entry.timestamp, timeZone)),
-                      h(TableCell, { align: 'right' }, entry.availability),
-                      h(TableCell, { align: 'right' }, entry.latency)
+                      'tr',
+                      { key: row.id },
+                      h('td', null, row.measure),
+                      h('td', null, `${row.namespace} / ${row.pod}`),
+                      h('td', null, row.workload || '\u2014'),
+                      h('td', null, h('b', null, row.display)),
+                      h('td', null, row.timestamp ? formatInstant(row.timestamp, props.timeZone) : '\u2014')
                     )
                   )
                 )
               )
-            )
-          : null
+            ),
+        h(SheetFooter, { report, right: 'Capacity profile' })
       );
     }
 
-    // Per-website availability and response time, drawn from the same report
-    // document as everything else. The cards are the only per-site table on the page:
-    // the availability section no longer repeats one, and each card carries its own
-    // collapsible table equivalent so a non-visual reader gets the same samples.
-    //
-    // The cards are partitioned by the endpoint's own `group` when the report
-    // publishes one, so the customer websites monitored by synthetic checks are a
-    // visible set rather than being interleaved with the platform's own routes. The
-    // grouping is data-driven - this page holds no customer name - and a report whose
-    // endpoints declare no group keeps the original flat grid.
-    function SiteAvailability(props) {
-      const report = props.report;
-      const section = (report.sections || []).find(item => item.id === 'availability');
-      if (!section || !['available', 'partial', 'stale'].includes(section.state)) {
-        return null;
-      }
-      const cards = siteCards(report);
-      const heading = h(Typography, { variant: 'h6', component: 'h2' }, 'Website availability and response time');
-      if (cards.length === 0) {
-        return h(
-          Box,
-          { component: 'section', sx: { mb: 3 }, 'aria-label': 'Website availability and response time' },
-          heading,
-          h(
-            Typography,
-            { variant: 'body2', color: 'text.secondary', sx: { mt: 0.5 } },
-            'No per-site endpoint summary was returned for this window; the section total above is not attributed to any site.'
-          )
-        );
-      }
-      const layout = siteGroups(cards);
-      const grid = groupCards =>
-        h(
-          Box,
-          {
-            sx: {
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
-              gap: 2
-            }
-          },
-          groupCards.map(card => h(SiteCard, { key: card.id, card, timeZone: props.timeZone }))
-        );
-      return h(
-        Box,
-        { component: 'section', sx: { mb: 3 }, 'aria-label': 'Website availability and response time' },
-        heading,
-        h(
-          Typography,
-          { variant: 'caption', color: 'text.secondary', component: 'div', sx: { mb: 1 } },
-          'One card per observed website, grouped by the endpoint group the report publishes and ordered worst state ' +
-            'first within each group. SLA, p95 and coverage are the report endpoint statistics; the charts are that ' +
-            `endpoint\u2019s own availability and response-time series in ${props.timeZone}. A gap is a gap, never a zero.`
-        ),
-        layout.grouped
-          ? layout.groups.map(group =>
-              h(
-                Box,
-                { key: `site-group-${group.name}`, component: 'section', 'aria-label': `${group.name} websites`, sx: { mb: 2 } },
-                h(
-                  Box,
-                  { sx: { display: 'flex', gap: 1, alignItems: 'baseline', flexWrap: 'wrap', mb: 1 } },
-                  h(Typography, { variant: 'subtitle1', component: 'h3' }, group.heading),
-                  h(
-                    Typography,
-                    { variant: 'caption', color: 'text.secondary' },
-                    `${group.cards.length} endpoint${group.cards.length === 1 ? '' : 's'}`
-                  )
-                ),
-                grid(group.cards)
-              )
-            )
-          : grid(cards)
-      );
-    }
+    // ---------------------------------------------------------------------------
+    // Screen-only appendix
+    // ---------------------------------------------------------------------------
 
-    function Chart(props) {
-      const row = props.row;
-      const points = row.points;
-      const geometry = { width: 720, height: 160, thresholds: row.thresholds };
-      const built = buildSeriesPaths(points, geometry);
-      if (built.paths.length === 0) {
-        return h(Typography, { variant: 'body2', color: 'text.secondary' }, 'No observed samples in this window.');
-      }
-      const strokes = built.paths.map((path, index) =>
-        h('path', {
-          key: `path-${index}`,
-          d: path,
-          fill: 'none',
-          stroke: 'currentColor',
-          strokeWidth: 1.5,
-          strokeLinejoin: 'round',
-          strokeLinecap: 'round'
-        })
-      );
-      const thresholds = (row.thresholds || []).map((threshold, index) =>
-        h('line', {
-          key: `threshold-${index}`,
-          x1: 0,
-          x2: geometry.width,
-          y1: built.y(threshold.value),
-          y2: built.y(threshold.value),
-          stroke: 'var(--mui-palette-warning-main, #f0a500)',
-          strokeDasharray: '4 4',
-          strokeWidth: 1
-        })
-      );
-      return h(
-        Box,
-        { sx: { width: '100%', overflowX: 'auto' } },
-        h(
-          'svg',
-          {
-            viewBox: `0 0 ${geometry.width} ${geometry.height + 18}`,
-            width: '100%',
-            height: 190,
-            role: 'img',
-            'aria-label': `${row.label} over the report window, ${row.observations} observations`
-          },
-          thresholds,
-          strokes,
-          h(
-            'text',
-            {
-              x: 0,
-              y: geometry.height + 14,
-              fontSize: 11,
-              fill: 'currentColor',
-              opacity: 0.7
-            },
-            formatInstant(points[0].timestamp, props.timeZone)
-          ),
-          h(
-            'text',
-            {
-              x: geometry.width,
-              y: geometry.height + 14,
-              fontSize: 11,
-              fill: 'currentColor',
-              opacity: 0.7,
-              textAnchor: 'end'
-            },
-            formatInstant(points[points.length - 1].timestamp, props.timeZone)
-          )
-        )
-      );
-    }
-
-    function SeriesDetail(props) {
-      const row = props.row;
-      const timeZone = props.timeZone;
-      const table = seriesTable(row.points, row.unit, 12);
-      return h(
-        Box,
-        { sx: { mt: 1 } },
-        h(Chart, { row, timeZone }),
-        h(
-          Typography,
-          { variant: 'caption', color: 'text.secondary', component: 'div', sx: { mt: 1 } },
-          `${row.observations} observed / ${row.expected || 'unknown'} expected samples` +
-            (row.coverage === null ? '' : ` (${Math.round(row.coverage * 100)}% coverage)`) +
-            (row.truncated ? ', truncated to the report bound' : '') +
-            (row.provenance
-              ? ` · query ${row.provenance.queryId} · catalog ${row.provenance.catalogVersion}`
-              : '')
-        ),
-        row.thresholds.length > 0
-          ? h(
-              Typography,
-              { variant: 'caption', color: 'text.secondary', component: 'div' },
-              `Reference lines: ${row.thresholds
-                .map(threshold => `${threshold.label} ${threshold.comparator === 'gte' ? '≥' : '≤'} ${formatValue(threshold.value, threshold.unit)}`)
-                .join(', ')}`
-            )
-          : null,
-        h(
-          'details',
-          { style: { marginTop: 8 } },
-          h('summary', { style: { cursor: 'pointer' } }, 'Table view'),
-          h(
-            Table,
-            { size: 'small' },
-            h(TableHead, null, h(TableRow, null, h(TableCell, null, 'Time'), h(TableCell, { align: 'right' }, 'Value'))),
-            h(
-              TableBody,
-              null,
-              table.map((entry, index) =>
-                h(
-                  TableRow,
-                  { key: `sample-${index}` },
-                  h(TableCell, null, formatInstant(entry.timestamp, timeZone)),
-                  h(TableCell, { align: 'right' }, entry.value)
-                )
-              )
-            )
-          )
-        )
-      );
-    }
-
-    function SectionView(props) {
+    function SectionAppendix(props) {
       const section = props.section;
       const described = describeState(section.state);
-      const rows = props.rows;
-      const [selected, setSelected] = useState(rows.length > 0 ? rows[0].id : '');
-      const selectedRow = rows.find(row => row.id === selected) || rows[0] || null;
+      const series = Array.isArray(section.series) ? section.series : [];
       return h(
-        Paper,
-        { variant: 'outlined', sx: { p: 2, mb: 2 }, component: 'section', 'aria-label': SECTION_TITLES[section.id] || section.id },
-        h(
-          Box,
-          { sx: { display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' } },
-          h(Typography, { variant: 'h6', component: 'h2', sx: { flexGrow: 1 } }, SECTION_TITLES[section.id] || section.title || section.id),
-          h(StateChip, { state: section.state })
-        ),
-        h(Typography, { variant: 'body2', color: 'text.secondary', sx: { mt: 0.5 } }, described.detail),
-        section.detail ? h(Typography, { variant: 'body2', sx: { mt: 0.5 } }, section.detail) : null,
+        'details',
+        { className: 'appendix-section' },
+        h('summary', null, `${section.title || section.id} \u2014 ${described.label}`),
+        h('p', { className: 'small muted' }, described.detail),
+        typeof section.detail === 'string' && section.detail !== '' ? h('p', null, section.detail) : null,
         (section.warnings || []).length > 0
           ? h(
-              Alert,
-              { severity: 'warning', sx: { mt: 1 } },
-              h(
-                Box,
-                { component: 'ul', sx: { m: 0, pl: 2 } },
-                section.warnings.map((warning, index) => h('li', { key: `warning-${index}` }, warning.message))
-              )
+              'ul',
+              { className: 'checks' },
+              section.warnings.map((warning, index) => h('li', { key: `warn-${index}` }, warning.message))
             )
           : null,
         (section.stats || []).length > 0
           ? h(
-              TableContainer,
-              { sx: { mt: 1 } },
+              'table',
+              null,
               h(
-                Table,
-                { size: 'small' },
+                'thead',
+                null,
                 h(
-                  TableHead,
+                  'tr',
                   null,
+                  h('th', { scope: 'col' }, 'Measure'),
+                  h('th', { scope: 'col' }, 'Value'),
+                  h('th', { scope: 'col' }, 'Measurement'),
+                  h('th', { scope: 'col' }, 'Confidence')
+                )
+              ),
+              h(
+                'tbody',
+                null,
+                section.stats.map(stat =>
                   h(
-                    TableRow,
-                    null,
-                    h(TableCell, null, 'Measure'),
-                    h(TableCell, { align: 'right' }, 'Value'),
-                    h(TableCell, null, 'Measurement'),
-                    h(TableCell, null, 'Confidence')
-                  )
-                ),
-                h(
-                  TableBody,
-                  null,
-                  section.stats.map(stat =>
-                    h(
-                      TableRow,
-                      { key: stat.id },
-                      h(TableCell, null, stat.label),
-                      h(TableCell, { align: 'right' }, formatStat(stat)),
-                      h(TableCell, null, stat.measurement === 'point_in_time' ? 'Snapshot' : 'Period'),
-                      h(TableCell, null, stat.confidence || 'unknown')
-                    )
+                    'tr',
+                    { key: stat.id },
+                    h('td', null, stat.label),
+                    h('td', null, formatStat(stat)),
+                    h('td', null, stat.measurement === 'point_in_time' ? 'Snapshot' : 'Period'),
+                    h('td', null, stat.confidence || 'unknown')
                   )
                 )
+              )
+            )
+          : null,
+        series.length > 0
+          ? h(
+              'table',
+              null,
+              h(
+                'thead',
+                null,
+                h(
+                  'tr',
+                  null,
+                  h('th', { scope: 'col' }, 'Series'),
+                  h('th', { scope: 'col' }, 'Unit'),
+                  h('th', { scope: 'col' }, 'Observed peak'),
+                  h('th', { scope: 'col' }, 'Samples')
+                )
+              ),
+              h(
+                'tbody',
+                null,
+                series.map(entry => {
+                  const points = seriesPoints(entry);
+                  const peak = seriesPeak(points);
+                  return h(
+                    'tr',
+                    { key: entry.id },
+                    h('td', null, entry.label || entry.id),
+                    h('td', null, entry.unit),
+                    h('td', null, formatValue(peak, entry.unit)),
+                    h(
+                      'td',
+                      null,
+                      `${entry.observationCount === undefined ? points.filter(point => point.value !== null).length : entry.observationCount}` +
+                        ` / ${entry.expectedCount === undefined ? points.length : entry.expectedCount}`
+                    )
+                  );
+                })
               )
             )
           : null,
         (section.intervals || []).length > 0
           ? h(
-              Box,
-              { sx: { mt: 1 } },
-              h(Typography, { variant: 'subtitle2' }, 'Failure periods'),
-              h(
-                Box,
-                { component: 'ul', sx: { m: 0, pl: 2 } },
-                section.intervals.map((interval, index) =>
-                  h(
-                    'li',
-                    { key: `interval-${index}` },
-                    `${formatInstant(interval.start, props.timeZone)} → ` +
-                      (interval.end ? formatInstant(interval.end, props.timeZone) : 'ongoing') +
-                      (interval.ongoing ? ' (no recovery observed)' : '')
-                  )
+              'ul',
+              { className: 'checks' },
+              section.intervals.map((interval, index) =>
+                h(
+                  'li',
+                  { key: `interval-${index}` },
+                  `${formatInstant(interval.start, props.timeZone)} \u2192 ` +
+                    (interval.end ? formatInstant(interval.end, props.timeZone) : 'ongoing') +
+                    (interval.ongoing ? ' (no recovery observed)' : '')
                 )
               )
-            )
-          : null,
-        rows.length > 0
-          ? h(
-              Box,
-              { sx: { mt: 1 } },
-              h(
-                Box,
-                { sx: { display: 'flex', gap: 1, flexWrap: 'wrap', alignItems: 'center' } },
-                h(
-                  TextField,
-                  {
-                    select: true,
-                    size: 'small',
-                    label: 'Series',
-                    value: selected,
-                    onChange: event => setSelected(event.target.value),
-                    sx: { minWidth: 260 }
-                  },
-                  rows.map(row =>
-                    h(
-                      MenuItem,
-                      { key: row.id, value: row.id },
-                      `${row.label} (peak ${formatValue(row.peak, row.unit)})`
-                    )
-                  )
-                )
-              ),
-              selectedRow ? h(SeriesDetail, { row: selectedRow, timeZone: props.timeZone }) : null
             )
           : null,
         (section.changes || []).length > 0
           ? h(
-              Box,
-              { sx: { mt: 1 } },
-              h(Typography, { variant: 'subtitle2' }, 'Changes'),
-              h(
-                Box,
-                { component: 'ul', sx: { m: 0, pl: 2 } },
-                section.changes.map((change, index) =>
-                  h(
-                    'li',
-                    { key: `change-${index}` },
-                    `${formatInstant(change.at, props.timeZone)} · ${change.kind}` +
-                      (change.workload ? ` · ${change.workload}` : '') +
-                      (change.summary ? ` · ${change.summary}` : '')
-                  )
+              'ul',
+              { className: 'checks' },
+              section.changes.map((change, index) =>
+                h(
+                  'li',
+                  { key: `change-${index}` },
+                  `${formatInstant(change.at, props.timeZone)} \u00b7 ${change.kind}` +
+                    (change.workload ? ` \u00b7 ${change.workload}` : '') +
+                    (change.summary ? ` \u00b7 ${change.summary}` : '')
                 )
               )
             )
@@ -8175,158 +9038,72 @@ data:
       );
     }
 
-    function FilterBar({ filters, onChange }) {
-      return h(Box, { sx: { mb: 2 } },
-        h(TextField, {
-          select: true, size: 'small', label: 'Reporting period', value: filters.window,
-          onChange: event => onChange({ window: event.target.value }),
-          sx: { minWidth: 160 }
-        }, WINDOWS.map(window => h(MenuItem, { key: window.id, value: window.id }, window.label))));
-    }
-
-    function Summary(props) {
+    function AppendixSheet(props) {
       const report = props.report;
-      const window = describeWindow(report);
+      const sections = orderedSections(report);
+      const coverage = coverageRows(report);
       return h(
-        Box,
-        { sx: { mb: 3 } },
-        h(
-          Box,
-          { sx: { display: 'flex', gap: 1, flexWrap: 'wrap', alignItems: 'center' } },
-          h(Typography, { variant: 'h5', component: 'h1', sx: { flexGrow: 1 } }, 'SRE report'),
-          h(StateChip, { state: props.overallState })
-        ),
-        h(
-          Typography,
-          { variant: 'body2', color: 'text.secondary', sx: { mt: 0.5 } },
-          `${window.range} · ${window.duration} · ${window.zone}`
-        ),
-        h(
-          Typography,
-          { variant: 'body2', color: 'text.secondary' },
-          `Tenant ${report.scope.tenant} · cluster ${report.scope.cluster}` +
-            ((report.scope.namespaces || []).length > 0 ? ` · namespaces ${report.scope.namespaces.join(', ')}` : ' · cluster-wide scope') +
-            (report.scope.workload ? ` · workload ${report.scope.workload}` : '') +
-            (report.scope.service ? ` · service ${report.scope.service}` : '')
-        ),
-        h(Typography, { variant: 'caption', color: 'text.secondary', component: 'div' }, `Generated ${describedFreshness(report)} · catalog ${report.catalogVersion}`),
-        // The primary observations and the per-website cards sit above the KPI
-        // summary: the four aligned peaks are what the report exists to lead with, the
-        // site cards answer "which website is up and how fast", and the summary rows
-        // below are the supporting period statistics.
-        props.children || null,
-        h(
-          Box,
-          { sx: { display: 'flex', gap: 2, flexWrap: 'wrap', mt: 2 } },
-          props.rows.map(row =>
-            h(
-              Paper,
-              { key: row.id, variant: 'outlined', sx: { p: 1.5, minWidth: 190, flex: '1 1 190px' } },
-              h(Typography, { variant: 'caption', color: 'text.secondary', component: 'div' }, row.label),
-              h(Typography, { variant: 'h6', component: 'div' }, row.value),
+        'section',
+        { className: 'sheet appendix', id: 'appendix', 'aria-labelledby': 'appendix-title' },
+        h(Masthead, { right: 'Appendix' }),
+        h('p', { className: 'kicker' }, 'Appendix'),
+        h('h2', { id: 'appendix-title' }, 'Supporting tables'),
+        h('p', { className: 'intro' }, 'Screen reference only. The printed briefing is the three sheets above.'),
+        sections.map(section => h(SectionAppendix, { key: section.id, section, timeZone: props.timeZone })),
+        coverage.length > 0
+          ? h(
+              'details',
+              null,
+              h('summary', null, 'Source coverage, retention and limitations'),
               h(
-                Typography,
-                { variant: 'caption', color: row.delta.tone === 'default' ? 'text.secondary' : `${row.delta.tone}.main`, component: 'div' },
-                row.delta.text === 'no comparison' ? '' : row.delta.text
+                'table',
+                null,
+                h(
+                  'thead',
+                  null,
+                  h(
+                    'tr',
+                    null,
+                    h('th', { scope: 'col' }, 'Source'),
+                    h('th', { scope: 'col' }, 'State'),
+                    h('th', { scope: 'col' }, 'Queries'),
+                    h('th', { scope: 'col' }, 'Failed'),
+                    h('th', { scope: 'col' }, 'Retention'),
+                    h('th', { scope: 'col' }, 'Latest sample')
+                  )
+                ),
+                h(
+                  'tbody',
+                  null,
+                  coverage.map(row =>
+                    h(
+                      'tr',
+                      { key: row.source },
+                      h('td', null, row.source),
+                      h('td', null, row.state.label),
+                      h('td', null, String(row.queries)),
+                      h('td', null, String(row.failedQueries)),
+                      h('td', null, row.retention),
+                      h('td', null, row.latestSample || '\u2014')
+                    )
+                  )
+                )
               )
             )
-          )
-        ),
-        (report.highlights || []).length > 0
+          : null,
+        (report.warnings || []).length > 0
           ? h(
-              Box,
-              { component: 'ul', sx: { mt: 2, mb: 0, pl: 2 } },
-              report.highlights.map((highlight, index) =>
-                h('li', { key: `highlight-${index}` }, highlight.text)
-              )
+              'ul',
+              { className: 'checks' },
+              report.warnings.map((warning, index) => h('li', { key: `report-warning-${index}` }, warning.message))
             )
           : null
       );
     }
 
-    function WorkloadOverview({ report }) {
-      const charts = workloadComparisons(report);
-      const stats = statIndex(report);
-      const measured = id => {
-        const stat = stats['workloads.' + id]?.stat;
-        return stat?.confidence !== 'unknown' && Number.isFinite(stat?.value?.value) ? stat.value.value : null;
-      };
-      const ready = measured('ready_replicas');
-      const desired = measured('desired_replicas');
-      const restarts = measured('restarts');
-      const observations = [];
-      if (ready !== null && desired !== null) {
-        observations.push(ready < desired
-          ? (desired - ready) + ' of ' + desired + ' desired replicas were unavailable at the end of the window.'
-          : ready + ' of ' + desired + ' desired replicas were ready at the end of the window.');
-      }
-      if (restarts !== null) observations.push('Observed container restarts during the window: ' + restarts + '.');
-      if (!charts.length) return null;
-      return h(Box, { component: 'section', sx: { mb: 3 } },
-        h(Typography, { variant: 'h6', component: 'h2' }, 'Workload profile'),
-        h(Typography, { variant: 'body2', sx: { mt: 0.5 } }, observations.join(' ')),
-        h(Box, { sx: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 2, mt: 1 } },
-          charts.map(chart => h(Paper, { key: chart.title, variant: 'outlined', sx: { p: 2 } },
-            h(Typography, { variant: 'subtitle1' }, chart.title),
-            chart.bars.map((bar, i) => h(Box, { key: bar.label, sx: { mt: 1.5 } },
-              h(Box, { sx: { display: 'flex', justifyContent: 'space-between', gap: 1 } },
-                h(Typography, { variant: 'caption' }, bar.label),
-                h(Typography, { variant: 'body2' }, bar.value)),
-              h(Box, { sx: { height: 8, bgcolor: 'action.hover', borderRadius: 1 } },
-                h(Box, { sx: { width: bar.percent + '%', height: '100%', borderRadius: 1,
-                  bgcolor: i ? 'info.main' : 'primary.main' } }))))))));
-    }
-
-    function Coverage(props) {
-      const rows = coverageRows(props.report);
-      if (rows.length === 0) {
-        return null;
-      }
-      return h(
-        'details',
-        { style: { marginBottom: 16 } },
-        h('summary', { style: { cursor: 'pointer' } }, 'Source coverage and retention'),
-        h(
-          Table,
-          { size: 'small' },
-          h(
-            TableHead,
-            null,
-            h(TableRow, null, h(TableCell, null, 'Source'), h(TableCell, null, 'State'), h(TableCell, { align: 'right' }, 'Queries'), h(TableCell, { align: 'right' }, 'Failed'), h(TableCell, null, 'Retention'), h(TableCell, null, 'Latest sample'))
-          ),
-          h(
-            TableBody,
-            null,
-            rows.map(row =>
-              h(
-                TableRow,
-                { key: row.source },
-                h(TableCell, null, row.source),
-                h(TableCell, null, h(StateChip, { state: props.report.coverage.find(entry => entry.source === row.source).state })),
-                h(TableCell, { align: 'right' }, String(row.queries)),
-                h(TableCell, { align: 'right' }, String(row.failedQueries)),
-                h(TableCell, null, row.retention),
-                h(TableCell, null, row.latestSample || '—')
-              )
-            )
-          )
-        )
-      );
-    }
-
-    function overallState(report) {
-      const states = orderedSections(report).map(section => section.state);
-      if (states.indexOf('unavailable') !== -1) {
-        return 'unavailable';
-      }
-      if (states.indexOf('partial') !== -1) {
-        return 'partial';
-      }
-      if (states.some(state => ['no_data', 'stale', 'out_of_retention', 'unsupported'].indexOf(state) !== -1)) {
-        return states.length > 0 ? 'partial' : 'no_data';
-      }
-      return states.length > 0 ? 'available' : 'no_data';
-    }
+    // ---------------------------------------------------------------------------
+    // The page
+    // ---------------------------------------------------------------------------
 
     function SreReportsPage() {
       const cluster = activeCluster();
@@ -8339,6 +9116,7 @@ data:
         compare: true
       });
       const [state, setState] = useState({ status: 'idle', report: null, error: null });
+      const [nonce, setNonce] = useState(0);
       const sequence = useRef(0);
 
       const load = useCallback(
@@ -8388,62 +9166,60 @@ data:
 
       useEffect(() => {
         load(filters);
-      }, [load, filters]);
+      }, [load, filters, nonce]);
+
+      // Print isolation. The console shell is outside this plugin's scoped subtree,
+      // so the print stylesheet can only hide it through a body class. The class is
+      // set for the duration of a print (the Print button and the browser's own
+      // Ctrl+P both fire these events) and removed afterwards, so no other route's
+      // print layout is affected, including while this page stays mounted.
+      useEffect(() => {
+        if (typeof window === 'undefined' || typeof document === 'undefined' || !document.body) {
+          return undefined;
+        }
+        const activeClass = 'sre-briefing-active';
+        const add = () => {
+          const briefingRoot = document.getElementById(BRIEFING_ROOT_ID);
+          if (briefingRoot && briefingRoot.getClientRects().length > 0) {
+            document.body.classList.add(activeClass);
+          }
+        };
+        const remove = () => {
+          if (document.body && document.body.classList) {
+            document.body.classList.remove(activeClass);
+          }
+        };
+        window.addEventListener('beforeprint', add);
+        window.addEventListener('afterprint', remove);
+        return () => {
+          window.removeEventListener('beforeprint', add);
+          window.removeEventListener('afterprint', remove);
+          remove();
+        };
+      }, []);
 
       const onChange = useCallback(patch => {
         setFilters(previous => Object.assign({}, previous, patch));
       }, []);
 
+      const onRefresh = useCallback(() => {
+        setNonce(previous => previous + 1);
+      }, []);
 
       const report = state.report;
       const timeZone = report ? report.timeZone || filters.timeZone : filters.timeZone;
-      const rows = useMemo(() => summaryRows(report), [report]);
-      const sections = useMemo(() => orderedSections(report), [report]);
-      const rankedBySection = useMemo(() => {
-        const map = {};
-        for (const section of sections) {
-          map[section.id] = (section.series || []).map(seriesRow => {
-            const points = seriesPoints(seriesRow);
-            return {
-              id: seriesRow.id,
-              label: seriesRow.label,
-              unit: seriesRow.unit,
-              kind: seriesRow.kind,
-              points,
-              peak: points.reduce((peak, point) => {
-                if (point.value === null) {
-                  return peak;
-                }
-                return peak === null || point.value > peak ? point.value : peak;
-              }, null),
-              observations: seriesRow.observationCount || 0,
-              expected: seriesRow.expectedCount || 0,
-              coverage: seriesRow.coverage && seriesRow.coverage.value !== undefined ? seriesRow.coverage.value : null,
-              truncated: seriesRow.truncated === true,
-              provenance: seriesRow.provenance || null,
-              thresholds: Array.isArray(seriesRow.thresholds) ? seriesRow.thresholds : []
-            };
-          });
-          map[section.id].sort((left, right) => {
-            const leftPeak = left.peak === null ? -Infinity : left.peak;
-            const rightPeak = right.peak === null ? -Infinity : right.peak;
-            if (leftPeak !== rightPeak) {
-              return rightPeak - leftPeak;
-            }
-            return left.id < right.id ? -1 : 1;
-          });
-        }
-        return map;
-      }, [sections]);
+      const reportWindow = useMemo(() => describeWindow(report), [report]);
 
       return h(
-        Box,
-        { sx: { p: 2, maxWidth: 1200, width: '100%', mx: 'auto' } },
-        h(FilterBar, { filters, onChange }),
+        'div',
+        { className: BRIEFING_SCOPE, id: BRIEFING_ROOT_ID },
+        h(StyleSheet, null),
+        h('a', { className: 'skip', href: '#brief' }, 'Skip to the briefing'),
+        h(Toolbar, { filters, timeZone, onChange, onRefresh }),
         state.status === 'error' && state.error
           ? h(
               Alert,
-              { severity: state.error.reason === 'unauthorized' ? 'warning' : 'error', sx: { mb: 2 } },
+              { severity: state.error.reason === 'unauthorized' ? 'warning' : 'error', sx: { m: 2 } },
               `${state.error.message}` +
                 (state.error.reason === 'unauthorized'
                   ? ' Your session is authenticated but no report grant covers this tenant, cluster or scope.'
@@ -8453,46 +9229,40 @@ data:
             )
           : null,
         state.status === 'loading'
-          ? h(Box, { sx: { display: 'flex', gap: 1, alignItems: 'center', mb: 2 } }, h(CircularProgress, { size: 18 }), h(Typography, { variant: 'body2' }, 'Loading the report…'))
-          : null,
-        report
           ? h(
-              Box,
-              null,
-              h(Summary, { report, rows, overallState: overallState(report) },
-                h(PrimaryObservations, { report, timeZone }),
-                h(SiteAvailability, { report, timeZone })),
-              h(WorkloadOverview, { report }),
-              sections.filter(section => ['available', 'partial', 'stale'].includes(section.state)).map(section =>
-                h(SectionView, { key: section.id, section, report, rows: rankedBySection[section.id] || [], timeZone })),
-              h('details', { style: { marginBottom: 16 } },
-                h('summary', { style: { cursor: 'pointer' } }, 'Data coverage and limitations'),
-                sections.filter(section => !['available', 'partial', 'stale'].includes(section.state)).map(section =>
-                  h(Box, { key: section.id, sx: { my: 1 } },
-                    h(Typography, { variant: 'subtitle2' }, section.title),
-                    h(Typography, { variant: 'body2' }, section.detail || describeState(section.state).detail))),
-                h(Coverage, { report })),
-              (report.warnings || []).length > 0
-                ? h(
-                    Alert,
-                    { severity: 'info', sx: { mt: 2 } },
-                    h(
-                      Box,
-                      { component: 'ul', sx: { m: 0, pl: 2 } },
-                      report.warnings.map((warning, index) => h('li', { key: `warning-${index}` }, warning.message))
-                    )
-                  )
-                : null
+              'p',
+              { className: 'small', style: { display: 'flex', gap: 8, alignItems: 'center', margin: '12px 16px' } },
+              h(CircularProgress, { size: 16 }),
+              'Loading the report\u2026'
             )
           : null,
-        state.status === 'idle'
-          ? h(Typography, { variant: 'body2', color: 'text.secondary' }, 'Choose a window and refresh to load a report.')
-          : null,
+        report
+          ? [
+              h(ExecutiveSheet, { key: 'brief', report, window: reportWindow, timeZone }),
+              h(ScorecardSheet, { key: 'scorecard', report, window: reportWindow, timeZone }),
+              h(CapacitySheet, { key: 'capacity', report, window: reportWindow, timeZone }),
+              h(AppendixSheet, { key: 'appendix', report, timeZone })
+            ]
+          : h(
+              'section',
+              { className: 'sheet', 'aria-labelledby': 'empty-title' },
+              h(Masthead, { right: filters.timeZone }),
+              h('p', { className: 'kicker' }, 'Reliability briefing'),
+              h('h1', { id: 'empty-title' }, 'Reliability in review'),
+              h(
+                'p',
+                { className: 'intro' },
+                state.status === 'error'
+                  ? 'No report is shown because the request did not return an authorized document. The error above names the failing side.'
+                  : 'Choose a reporting period and refresh to load the authorized report for this console cluster.'
+              ),
+              h('p', { className: 'small muted' }, 'Missing data is shown as missing, never as zero, and a failed probe is never reported as a customer outage.')
+            ),
         h(
-          Typography,
-          { variant: 'caption', color: 'text.secondary', component: 'div', sx: { mt: 3 } },
+          'p',
+          { className: 'small muted screen-only', style: { margin: '12px 16px' } },
           `Reports are read from ${API_PREFIX} on the console origin and scoped server-side. ` +
-            'Missing data is shown as missing, never as zero.'
+            'No credential, query editor or global fallback is available to this page.'
         )
       );
     }
@@ -8525,15 +9295,15 @@ data:
   package.json: |
     {
       "name": "@sre-platform/headlamp-sre-reports",
-      "version": "0.1.5",
-      "description": "Read-only SRE period reports for the Headlamp operator console: aligned peak observations, per-website availability and response-time charts, workloads, alerts and changes, with explicit coverage, retention and failure states",
+      "version": "0.1.6",
+      "description": "Read-only SRE period reports for the Headlamp operator console as a three-sheet reliability briefing: a computed customer-impact headline with a labelled outcome donut and internal exceptions, an endpoint scorecard with observed uptime, shared-scale p95 bars, failure periods and expandable timing values, and a capacity profile with aligned cluster CPU and memory series, marked peaks and independent single-pod leaders",
       "private": true,
       "license": "Apache-2.0",
       "main": "src/view.js",
       "type": "module",
       "scripts": {
         "build": "node build.mjs",
-        "test": "node --test test/format.test.mjs test/report.test.mjs test/primary.test.mjs test/sites.test.mjs test/payload.test.mjs"
+        "test": "node --test test/format.test.mjs test/report.test.mjs test/primary.test.mjs test/sites.test.mjs test/briefing.test.mjs test/payload.test.mjs"
       },
       "devDependencies": {
         "@kinvolk/headlamp-plugin": "0.13.1"
@@ -18316,7 +19086,7 @@ spec:
   template:
     metadata:
       annotations:
-        sre.platform.io/headlamp-plugins-sha256: daa3e7c1ad2a482eab9e442475bbd0d92a1d0c1246c9be3ac4225ca6904dfb1e
+        sre.platform.io/headlamp-plugins-sha256: 8bb602d5ac58c0d0b20372d492dfab36a1a043650050f7416fa59ede326d9c0f
       labels:
         app.kubernetes.io/name: headlamp
         app.kubernetes.io/instance: headlamp
